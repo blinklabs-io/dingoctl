@@ -70,11 +70,16 @@ func Example_table() {
 		},
 	}
 
+	renderer := printer.Table()
+	if renderer == nil {
+		return
+	}
+
 	// Render styled table with borders
-	printer.Table().Render(table)
+	renderer.Render(table)
 
 	// Or render simple table without borders
-	printer.Table().RenderSimple(table)
+	renderer.RenderSimple(table)
 }
 
 // Example_progressBar demonstrates progress bar usage.
