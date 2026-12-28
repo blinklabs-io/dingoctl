@@ -47,6 +47,8 @@ Each profile can have its own connection settings, TLS configuration, and defaul
 	cmd.AddCommand(newConfigUseCmd())
 	cmd.AddCommand(newConfigCurrentCmd())
 	cmd.AddCommand(newConfigPathCmd())
+	cmd.AddCommand(newConfigImportK8sCmd())
+	cmd.AddCommand(newConfigCheckCmd())
 
 	return cmd
 }

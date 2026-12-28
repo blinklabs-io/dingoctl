@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"os"
 	"sync"
 
 	"github.com/blinklabs-io/dingoctl/internal/client"
@@ -49,6 +50,7 @@ func GetClient() (*client.Client, error) {
 			MaxRetries:     client.DefaultConfig().MaxRetries,
 			RetryBaseDelay: client.DefaultConfig().RetryBaseDelay,
 			RetryMaxDelay:  client.DefaultConfig().RetryMaxDelay,
+			WarnWriter:     os.Stderr,
 		}
 		sessionClient, sessionErr = client.New(cfg)
 	})

@@ -18,7 +18,10 @@
 // don't each reinvent the wheel.
 package client
 
-import "time"
+import (
+	"io"
+	"time"
+)
 
 // Config holds all parameters needed to open a connection to the Bark server.
 type Config struct {
@@ -45,6 +48,14 @@ type Config struct {
 	RetryBaseDelay time.Duration
 	// RetryMaxDelay caps the per-attempt backoff ceiling.
 	RetryMaxDelay time.Duration
+	// Now returns the current time used to check the mTLS client
+	// certificate's validity window.  When nil, time.Now is used.
+	Now func() time.Time
+	// WarnWriter receives a one-line warning when the mTLS client
+	// certificate expires within ClientCertExpiryWarning.  When nil, no
+	// warning is written.  It should not be the writer that carries
+	// structured command output.
+	WarnWriter io.Writer
 }
 
 // DefaultConfig returns a Config with production-safe defaults.

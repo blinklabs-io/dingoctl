@@ -77,6 +77,51 @@ dingoctl config set connect localhost:8080
 dingoctl config set --profile mainnet tls true
 ```
 
+### Importing mTLS Credentials from Kubernetes
+
+`config import-k8s` builds an mTLS profile from a Kubernetes TLS Secret
+holding `tls.crt` and `tls.key`, for example one issued by cert-manager:
+
+```bash
+# Read the Secret with kubectl; its own ca.crt is the server CA bundle
+dingoctl config import-k8s --secret dingoctl-client -n dingo \
+  --connect bark.example.com:443 --use
+
+# Server CA bundle published separately, e.g. by trust-manager
+dingoctl config import-k8s --secret dingoctl-client -n dingo \
+  --ca-configmap cluster-ca-bundle --ca-key ca.crt
+
+# Offline, from a manifest file or stdin
+kubectl get secret dingoctl-client -o yaml | \
+  dingoctl config import-k8s --from-file - --profile mainnet
+```
+
+- `--context`, `--namespace`/`-n` and `--kubeconfig` are passed to kubectl.
+- The CA bundle comes from the first of `--ca-file`, `--ca-secret`,
+  `--ca-configmap`, or the Secret's own `ca.crt` (`--ca-key` names another
+  key). Import fails if none of them holds a CA bundle.
+- The keypair and CA bundle are validated before anything is written. The
+  files go to `<config-dir>/certs/<profile>/` with mode `0600`, and the
+  profile is set to `tls: true` with `ca_cert`, `client_cert` and
+  `client_key` pointing at them.
+- The profile defaults to the Secret name. Profile names may contain only
+  lowercase letters, digits, `-` and `_`, so a Secret name containing `.`
+  needs `--profile`.
+- An existing profile keeps its `connect`, `timeout` and `output` unless
+  `--connect` is given. A new profile defaults to `localhost:8080`.
+
+### Checking a Profile
+
+`config check [--profile <name>]` inspects a profile's TLS files locally. It
+reports the client certificate's subject CN, issuer, validity window, time
+remaining, and a status: `plaintext`, `valid`, `expiring_soon` (within 7
+days), `expired` or `not_yet_valid`. It exits non-zero when a TLS file is
+missing or mismatched, or the certificate is expired or not yet valid.
+
+Every command that connects refuses an expired or not-yet-valid client
+certificate before dialing, and prints a warning to stderr when it expires
+within 7 days.
+
 ### Environment Variables
 
 Override any configuration setting with environment variables:
