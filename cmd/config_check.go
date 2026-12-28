@@ -38,15 +38,16 @@ const (
 
 // newConfigCheckCmd creates the 'config check' subcommand.
 func newConfigCheckCmd() *cobra.Command {
-	var profileName string
+	var profileFlag string
 
 	cmd := &cobra.Command{
 		Use:   "check",
 		Short: "Check a profile's TLS files and client certificate expiry",
 		Long: `Check a profile's TLS settings locally, without connecting to the node.
 
-The CA bundle must parse, and the client certificate and key must exist and
-match. The status is one of:
+The CA bundle must parse, every certificate in the client certificate chain
+must parse, and the client certificate and key must match. The status is one
+of:
 
   plaintext      the profile does not use TLS
   valid          TLS files are usable (with or without a client certificate)
@@ -62,13 +63,11 @@ Examples:
   dingoctl config check --profile mainnet --output json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
-			if profileName == "" {
-				profileName = cfg.CurrentProfile
-			}
+			profileName := resolveProfileName(profileFlag, cfg)
 			profile := cfg.GetProfile(profileName)
 			if profile == nil {
 				return fmt.Errorf("profile %q does not exist", profileName)
@@ -97,7 +96,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringVar(&profileName, "profile", "", "profile name (default: current profile)")
+	cmd.Flags().StringVar(&profileFlag, "profile", "", "profile name (default: $DINGOCTL_PROFILE, then the current profile)")
 
 	return cmd
 }
@@ -140,12 +139,9 @@ func checkProfile(name string, p *config.Profile, now time.Time) (configCheckRes
 	if err != nil {
 		return result, fmt.Errorf("profile %q: loading mTLS keypair (%q, %q): %w", name, p.ClientCert, p.ClientKey, err)
 	}
-	leaf := pair.Leaf
-	if leaf == nil {
-		leaf, err = x509.ParseCertificate(pair.Certificate[0])
-		if err != nil {
-			return result, fmt.Errorf("profile %q: parsing client certificate %q: %w", name, p.ClientCert, err)
-		}
+	leaf, err := client.ParseCertificateChain(pair)
+	if err != nil {
+		return result, fmt.Errorf("profile %q: client certificate %q: %w", name, p.ClientCert, err)
 	}
 
 	info := client.InspectCertificate(leaf, now)
@@ -212,7 +208,11 @@ func (r configCheckResult) String() string {
 }
 
 func (r configCheckResult) TableHeader() []string {
-	return []string{"profile", "connect", "tls", "subject_cn", "not_before", "not_after", "remaining", "status"}
+	return []string{
+		"profile", "connect", "tls", "insecure", "subject_cn", "issuer",
+		"not_before", "not_after", "remaining",
+		"ca_cert", "client_cert", "client_key", "status",
+	}
 }
 
 func (r configCheckResult) TableRows() [][]string {
@@ -224,7 +224,8 @@ func (r configCheckResult) TableRows() [][]string {
 		notAfter = r.NotAfter.Format(time.RFC3339)
 	}
 	return [][]string{{
-		r.Profile, r.Connect, strconv.FormatBool(r.TLS), r.SubjectCN,
-		notBefore, notAfter, r.Remaining, r.Status,
+		r.Profile, r.Connect, strconv.FormatBool(r.TLS), strconv.FormatBool(r.Insecure),
+		r.SubjectCN, r.Issuer, notBefore, notAfter, r.Remaining,
+		r.CACert, r.ClientCert, r.ClientKey, r.Status,
 	}}
 }

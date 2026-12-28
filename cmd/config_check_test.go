@@ -15,9 +15,11 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +104,7 @@ func TestConfigCheck_ClientCertificateStatus(t *testing.T) {
 				t.Fatalf("check failed: %v", err)
 			}
 			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr) ||
-				!strings.Contains(err.Error(), p.ClientCert)) {
+				!strings.Contains(err.Error(), strconv.Quote(p.ClientCert))) {
 				t.Fatalf("error = %v, want one containing %q and the certificate path", err, tt.wantErr)
 			}
 			res := decodeCheckJSON(t, env)
@@ -133,6 +135,10 @@ func TestConfigCheck_TLSWithoutClientCertificate(t *testing.T) {
 func TestConfigCheck_BrokenFilesFail(t *testing.T) {
 	good := validPKI(t, "ca")
 	other := validPKI(t, "ca")
+	corruptChain := filepath.Join(t.TempDir(), "chain.crt")
+	if err := os.WriteFile(corruptChain, bytes.Join([][]byte{good.certPEM, corruptCertPEM}, nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name    string
 		mutate  func(p config.Profile) config.Profile
@@ -150,6 +156,10 @@ func TestConfigCheck_BrokenFilesFail(t *testing.T) {
 			return p
 		}, good.caPEM, good.keyPEM, "loading mTLS keypair"},
 		{"mismatched key", nil, good.caPEM, other.keyPEM, "loading mTLS keypair"},
+		{"corrupt chain certificate", func(p config.Profile) config.Profile {
+			p.ClientCert = corruptChain
+			return p
+		}, good.caPEM, good.keyPEM, "certificate 2 of the chain"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -185,13 +195,15 @@ func TestConfigCheck_OutputFormats(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			env := setupConfigCmdTest(t, format)
 			pki := newTestPKI(t, "clients-ca", time.Now().Add(-time.Hour), time.Now().Add(48*time.Hour))
-			writeCheckProfile(t, env, pki.caPEM, pki.certPEM, pki.keyPEM)
+			p := writeCheckProfile(t, env, pki.caPEM, pki.certPEM, pki.keyPEM)
 
 			if err := executeConfigCmd(nil, "check", "--profile", "node"); err != nil {
 				t.Fatalf("check failed: %v", err)
 			}
 			out := env.out.String()
-			for _, want := range []string{"node", "operator", checkStatusExpiringSoon} {
+			for _, want := range []string{
+				"node", "operator", "CN=clients-ca", p.CACert, p.ClientCert, p.ClientKey, checkStatusExpiringSoon,
+			} {
 				if !strings.Contains(out, want) {
 					t.Errorf("%s output %q does not contain %q", format, out, want)
 				}
@@ -203,5 +215,141 @@ func TestConfigCheck_OutputFormats(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConfigCheck_TableColumnsMatchRows(t *testing.T) {
+	r := configCheckResult{
+		Issuer: "CN=ca", Insecure: true, CACert: "ca.crt", ClientCert: "tls.crt", ClientKey: "tls.key",
+	}
+	header, rows := r.TableHeader(), r.TableRows()
+	if len(rows) != 1 || len(rows[0]) != len(header) {
+		t.Fatalf("rows = %q, want one row with %d cells", rows, len(header))
+	}
+	got := map[string]string{}
+	for i, name := range header {
+		got[name] = rows[0][i]
+	}
+	for name, want := range map[string]string{
+		"issuer": "CN=ca", "insecure": "true", "ca_cert": "ca.crt", "client_cert": "tls.crt", "client_key": "tls.key",
+	} {
+		if got[name] != want {
+			t.Errorf("column %q = %q, want %q", name, got[name], want)
+		}
+	}
+}
+
+func TestConfigCheck_ProfilePrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+		args []string
+		want string
+	}{
+		{"current profile", "", nil, "default"},
+		{"environment over current profile", "mainnet", nil, "mainnet"},
+		{"flag over environment", "mainnet", []string{"--profile", "preview"}, "preview"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "json")
+			cfg := config.Default()
+			cfg.SetProfile("mainnet", config.Profile{Connect: "mainnet.example.com:443"})
+			cfg.SetProfile("preview", config.Profile{Connect: "preview.example.com:443"})
+			if err := cfg.SaveTo(env.configPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DINGOCTL_PROFILE", tt.env)
+
+			if err := executeConfigCmd(nil, append([]string{"check"}, tt.args...)...); err != nil {
+				t.Fatalf("check failed: %v", err)
+			}
+			if res := decodeCheckJSON(t, env); res.Profile != tt.want {
+				t.Errorf("checked profile %q, want %q", res.Profile, tt.want)
+			}
+		})
+	}
+}
+
+// useHomeDefaultConfig points the default config location at a temporary home
+// directory, saves cfg there, and fails the test if anything in that config
+// directory has changed by the end.
+func useHomeDefaultConfig(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("DINGOCTL_CONFIG", "")
+	path := config.GetConfigPath()
+	if !strings.HasPrefix(path, home) {
+		t.Fatalf("default config path %q is outside the test home %q", path, home)
+	}
+	if err := cfg.SaveTo(path); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		assertFileContent(t, path, want)
+		entries, err := os.ReadDir(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Errorf("default config directory holds %v, want only the config file", entries)
+		}
+	})
+}
+
+func TestConfigCheck_HonorsConfigFlag(t *testing.T) {
+	env := setupConfigCmdTest(t, "json")
+	writeCheckProfile(t, env, []byte("junk"), nil, nil)
+	home := config.Default()
+	home.SetProfile("node", config.Profile{Connect: "home.example.com:443"})
+	useHomeDefaultConfig(t, home)
+	globalFlags.ConfigFile = env.configPath
+
+	err := executeConfigCmd(nil, "check", "--profile", "node")
+	if err == nil || !strings.Contains(err.Error(), "no valid PEM certificates") {
+		t.Fatalf("error = %v, want the --config profile's CA error", err)
+	}
+}
+
+func TestConfigSubcommands_HonorConfigFlag(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	selected := config.Default()
+	selected.SetProfile("node", config.Profile{Connect: "selected.example.com:443"})
+	if err := selected.SaveTo(env.configPath); err != nil {
+		t.Fatal(err)
+	}
+	useHomeDefaultConfig(t, config.Default())
+	globalFlags.ConfigFile = env.configPath
+
+	steps := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"path"}, env.configPath},
+		{[]string{"list"}, "node"},
+		{[]string{"use", "node"}, "node"},
+		{[]string{"current"}, "node"},
+		{[]string{"set", "connect", "changed.example.com:443"}, "changed.example.com:443"},
+		{[]string{"get", "connect"}, "changed.example.com:443"},
+	}
+	for _, step := range steps {
+		env.out.Reset()
+		if err := executeConfigCmd(nil, step.args...); err != nil {
+			t.Fatalf("config %q failed: %v", step.args, err)
+		}
+		if !strings.Contains(env.out.String(), step.want) {
+			t.Errorf("config %q printed %q, want it to contain %q", step.args, env.out.String(), step.want)
+		}
+	}
+	got := loadTestConfig(t, env.configPath)
+	if p := got.GetProfile("node"); got.CurrentProfile != "node" || p == nil || p.Connect != "changed.example.com:443" {
+		t.Errorf("selected config was not updated: %+v", got)
 	}
 }

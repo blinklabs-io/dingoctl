@@ -41,6 +41,7 @@ dingoctl --connect mainnet.example.com:443 --tls <command>
 ### Configuration File
 
 Configuration is stored at `~/.config/dingoctl/config.yaml` (XDG-compliant).
+`--config <file>` or `DINGOCTL_CONFIG` selects another file.
 
 Example configuration:
 
@@ -100,10 +101,15 @@ kubectl get secret dingoctl-client -o yaml | \
 - The CA bundle comes from the first of `--ca-file`, `--ca-secret`,
   `--ca-configmap`, or the Secret's own `ca.crt` (`--ca-key` names another
   key). Import fails if none of them holds a CA bundle.
-- The keypair and CA bundle are validated before anything is written. The
-  files go to `<config-dir>/certs/<profile>/` with mode `0600`, and the
-  profile is set to `tls: true` with `ca_cert`, `client_cert` and
-  `client_key` pointing at them.
+- The keypair, every certificate in the client chain, and the CA bundle are
+  validated before anything is written. Comments and other text around the PEM
+  blocks are kept; a malformed or truncated block, or one with PEM headers such
+  as a legacy encrypted key, is rejected.
+- The files go to `certs/<profile>/` next to the config file in use, including
+  one selected with `--config`, with mode `0600`. The profile is set to
+  `tls: true` with `ca_cert`, `client_cert` and `client_key` pointing at them.
+- The three files are replaced together. If the import fails, the previous
+  files are kept.
 - The profile defaults to the Secret name. Profile names may contain only
   lowercase letters, digits, `-` and `_`, so a Secret name containing `.`
   needs `--profile`.
@@ -112,11 +118,13 @@ kubectl get secret dingoctl-client -o yaml | \
 
 ### Checking a Profile
 
-`config check [--profile <name>]` inspects a profile's TLS files locally. It
-reports the client certificate's subject CN, issuer, validity window, time
-remaining, and a status: `plaintext`, `valid`, `expiring_soon` (within 7
-days), `expired` or `not_yet_valid`. It exits non-zero when a TLS file is
-missing or mismatched, or the certificate is expired or not yet valid.
+`config check [--profile <name>]` inspects a profile's TLS files locally.
+Without `--profile` it checks `DINGOCTL_PROFILE`, then the current profile. It
+reports the TLS file paths, the client certificate's subject CN, issuer,
+validity window, time remaining, and a status: `plaintext`, `valid`,
+`expiring_soon` (within 7 days), `expired` or `not_yet_valid`. It exits
+non-zero when a TLS file is missing, corrupt or mismatched, or the certificate
+is expired or not yet valid.
 
 Every command that connects refuses an expired or not-yet-valid client
 certificate before dialing, and prints a warning to stderr when it expires

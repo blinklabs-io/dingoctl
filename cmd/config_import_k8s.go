@@ -31,9 +31,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/blinklabs-io/dingoctl/internal/client"
 	"github.com/blinklabs-io/dingoctl/internal/config"
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
@@ -62,7 +64,7 @@ var runKubectl kubectlRunner = execKubectl
 
 func execKubectl(ctx context.Context, args []string) ([]byte, error) {
 	var stderr bytes.Buffer
-	//nolint:gosec // argv comes from validated operator flags and no shell is involved
+	// #nosec G204 -- fixed binary, no shell; object names are validated and other values are single --flag=value arguments
 	c := exec.CommandContext(ctx, "kubectl", args...)
 	c.Stderr = &stderr
 	out, err := c.Output()
@@ -122,7 +124,10 @@ Secret's own ca.crt (see --ca-key). The Secret is read with kubectl, or from
 a YAML or JSON manifest with --from-file.
 
 The certificate, key and CA bundle are validated, then written with mode 0600
-to <config-dir>/certs/<profile>/, and the profile is updated to use them.
+to certs/<profile>/ next to the config file (see --config), and the profile is
+updated to use them. Comments and other text around the PEM blocks are kept,
+but a malformed or truncated block, or one with PEM headers, is rejected. If
+the import fails, the profile's previous files are kept.
 
 Profile names may contain only lowercase letters, digits, '-' and '_'. A
 Secret name containing '.' therefore needs an explicit --profile.
@@ -163,7 +168,8 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		return err
 	}
 
-	cfg, err := config.Load()
+	configPath := selectedConfigPath()
+	cfg, err := config.LoadFrom(configPath)
 	if err != nil {
 		return err
 	}
@@ -206,7 +212,7 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		return err
 	}
 
-	configDir, err := filepath.Abs(config.GetConfigDir())
+	configDir, err := filepath.Abs(filepath.Dir(configPath))
 	if err != nil {
 		return fmt.Errorf("resolving config directory: %w", err)
 	}
@@ -214,14 +220,6 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 	caPath := filepath.Join(profileDir, importedCAFile)
 	certPath := filepath.Join(profileDir, importedCertFile)
 	keyPath := filepath.Join(profileDir, importedKeyFile)
-
-	if err := writePrivateFiles(configDir, profileDir, []privateFile{
-		{path: caPath, data: caPEM},
-		{path: certPath, data: certPEM},
-		{path: keyPath, data: keyPEM},
-	}); err != nil {
-		return err
-	}
 
 	profile := config.Profile{
 		Connect: defaultImportAddr,
@@ -244,7 +242,12 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 	if opts.use {
 		cfg.CurrentProfile = profileName
 	}
-	if err := cfg.Save(); err != nil {
+	err = installProfileFiles(profileDir, []privateFile{
+		{name: importedCAFile, data: caPEM},
+		{name: importedCertFile, data: certPEM},
+		{name: importedKeyFile, data: keyPEM},
+	}, func() error { return cfg.SaveTo(configPath) })
+	if err != nil {
 		return err
 	}
 
@@ -484,22 +487,19 @@ func resolveCABundle(ctx context.Context, opts importK8sOptions, secret *k8sObje
 // validateImportedPEM checks everything that would make the profile unusable
 // before any file is written, and returns the client leaf certificate.
 func validateImportedPEM(certPEM, keyPEM, caPEM []byte) (*x509.Certificate, error) {
+	if _, err := decodePEMBlocks(secretCertKey, certPEM); err != nil {
+		return nil, err
+	}
+	if _, err := decodePEMBlocks(secretKeyKey, keyPEM); err != nil {
+		return nil, err
+	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("invalid client keypair (%s, %s): %w", secretCertKey, secretKeyKey, err)
 	}
-	if err := checkCompletePEM(secretCertKey, certPEM); err != nil {
-		return nil, err
-	}
-	if err := checkCompletePEM(secretKeyKey, keyPEM); err != nil {
-		return nil, err
-	}
-	leaf := pair.Leaf
-	if leaf == nil {
-		leaf, err = x509.ParseCertificate(pair.Certificate[0])
-		if err != nil {
-			return nil, fmt.Errorf("parsing client certificate: %w", err)
-		}
+	leaf, err := client.ParseCertificateChain(pair)
+	if err != nil {
+		return nil, fmt.Errorf("invalid client certificate (%s): %w", secretCertKey, err)
 	}
 	now := time.Now()
 	if now.After(leaf.NotAfter) {
@@ -520,16 +520,45 @@ func validateImportedPEM(certPEM, keyPEM, caPEM []byte) (*x509.Certificate, erro
 	return leaf, nil
 }
 
-func checkCompletePEM(name string, pemBytes []byte) error {
-	for rest := pemBytes; ; {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
+var (
+	pemBegin = []byte("-----BEGIN")
+	pemEnd   = []byte("-----END")
+)
+
+// decodePEMBlocks decodes every PEM block in data, allowing text such as
+// bundle comments around them. pem.Decode skips input it cannot parse until it
+// reaches a valid block, and so would the TLS loader later, so a damaged
+// certificate would silently vanish from a chain or bundle. Each decode must
+// therefore consume exactly one BEGIN and one END marker, and none may remain
+// after the last block. Blocks with headers are refused because
+// x509.CertPool.AppendCertsFromPEM skips them just as silently.
+func decodePEMBlocks(name string, data []byte) ([]*pem.Block, error) {
+	var blocks []*pem.Block
+	for {
+		block, rest := pem.Decode(data)
+		markers := 1
+		consumed := data[:len(data)-len(rest)]
 		if block == nil {
-			if len(bytes.TrimSpace(rest)) > 0 {
-				return fmt.Errorf("%s contains trailing or truncated PEM data", name)
-			}
-			return nil
+			markers = 0
+			consumed = data
 		}
+		if bytes.Count(consumed, pemBegin) != markers || bytes.Count(consumed, pemEnd) != markers {
+			return nil, fmt.Errorf(
+				"%s contains malformed, trailing or truncated PEM data near block %d; every BEGIN line must start a complete block",
+				name, len(blocks)+1,
+			)
+		}
+		if block == nil {
+			return blocks, nil
+		}
+		if len(block.Headers) != 0 {
+			return nil, fmt.Errorf(
+				"%s PEM block %d has headers, such as those of a legacy encrypted key; only blocks without headers are allowed",
+				name, len(blocks)+1,
+			)
+		}
+		blocks = append(blocks, block)
+		data = rest
 	}
 }
 
@@ -537,122 +566,221 @@ func checkCompletePEM(name string, pemBytes []byte) error {
 // skips blocks it cannot parse: a bundle with a corrupt certificate or a
 // stray private key is rejected rather than written next to the profile.
 func validateCABundle(caPEM []byte) error {
-	count := 0
-	rest := caPEM
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			if count > 0 && len(bytes.TrimSpace(rest)) > 0 {
-				return errors.New("CA bundle contains trailing or truncated PEM data")
-			}
-			break
-		}
+	blocks, err := decodePEMBlocks("CA bundle", caPEM)
+	if err != nil {
+		return err
+	}
+	if len(blocks) == 0 {
+		return errors.New("CA bundle contains no PEM certificates")
+	}
+	for i, block := range blocks {
 		if block.Type != "CERTIFICATE" {
 			return fmt.Errorf("CA bundle contains a %q PEM block; only certificates are allowed", block.Type)
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return fmt.Errorf("CA bundle certificate %d: %w", count+1, err)
+			return fmt.Errorf("CA bundle certificate %d: %w", i+1, err)
 		}
-		count++
-	}
-	if count == 0 {
-		return errors.New("CA bundle contains no PEM certificates")
 	}
 	return nil
 }
 
 type privateFile struct {
-	path string
+	name string
 	data []byte
 }
 
-// writePrivateFiles creates <configDir>/certs and profileDir owner-only and
-// replaces each file atomically. A symlinked directory or file is refused so
-// the key cannot be written outside the config directory.
-func writePrivateFiles(configDir, profileDir string, files []privateFile) error {
-	if err := os.MkdirAll(configDir, 0o750); err != nil {
+// renamePath is replaced in tests to fail a chosen step of the directory swap.
+var renamePath = os.Rename
+
+// installProfileFiles replaces profileDir with a directory holding files, then
+// runs commit. The CA, certificate and key are only usable as a set, so they
+// are staged together and swapped in as one directory; if any step up to and
+// including commit fails, the previous directory is put back. Symlinks are
+// refused so the key cannot be written outside the config directory.
+func installProfileFiles(profileDir string, files []privateFile, commit func() error) (err error) {
+	parent := filepath.Dir(profileDir)
+	if err := os.MkdirAll(filepath.Dir(parent), 0o750); err != nil {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
-	for _, dir := range []string{filepath.Dir(profileDir), profileDir} {
-		if err := ensurePrivateDir(dir); err != nil {
-			return err
+	if err := ensurePrivateDir(parent); err != nil {
+		return err
+	}
+	hadPrevious, err := checkProfileDir(profileDir, files)
+	if err != nil {
+		return err
+	}
+
+	// Staging and backup both live in a new owner-only directory with an
+	// unpredictable name, so neither path can be a planted symlink. The
+	// leading '.' cannot collide with a profile name.
+	work, err := os.MkdirTemp(parent, "."+filepath.Base(profileDir)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("creating staging directory: %w", err)
+	}
+	staged := filepath.Join(work, "new")
+	backup := filepath.Join(work, "old")
+	keepWork := false
+	defer func() {
+		if keepWork {
+			return
+		}
+		if rmErr := os.RemoveAll(work); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("removing %q, which may hold private keys: %w", work, rmErr))
+		}
+	}()
+
+	if err := writeStagedFiles(staged, files); err != nil {
+		return err
+	}
+
+	if hadPrevious {
+		if err := renamePath(profileDir, backup); err != nil {
+			return fmt.Errorf("setting aside %q: %w", profileDir, err)
 		}
 	}
-	// Check every target before replacing any, so a refused file does not
-	// leave the profile with a mix of old and new material.
-	for _, f := range files {
-		if err := checkReplaceable(f.path); err != nil {
-			return err
+	restore := func(cause error) error {
+		if !hadPrevious {
+			return cause
+		}
+		if err := renamePath(backup, profileDir); err != nil {
+			keepWork = true
+			return errors.Join(cause, fmt.Errorf(
+				"restoring %q failed; the previous files are in %q: %w", profileDir, backup, err,
+			))
+		}
+		return cause
+	}
+	if err := renamePath(staged, profileDir); err != nil {
+		return restore(fmt.Errorf("replacing %q: %w", profileDir, err))
+	}
+	if err := commit(); err != nil {
+		if undoErr := renamePath(profileDir, staged); undoErr != nil {
+			keepWork = hadPrevious
+			return errors.Join(err, fmt.Errorf(
+				"withdrawing the new files in %q failed; any previous files are in %q: %w", profileDir, backup, undoErr,
+			))
+		}
+		return restore(err)
+	}
+	if hadPrevious {
+		if err := moveUnmanagedFiles(backup, profileDir, files); err != nil {
+			keepWork = true
+			return fmt.Errorf("profile imported, but other files from %q are still in %q: %w", profileDir, backup, err)
 		}
 	}
+	return nil
+}
+
+func writeStagedFiles(dir string, files []privateFile) (err error) {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return fmt.Errorf("creating staging directory: %w", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening staging directory: %w", err)
+	}
+	// Windows refuses to rename a directory that still has open handles, so
+	// every handle is closed before returning.
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("closing staging directory: %w", closeErr)
+		}
+	}()
 	for _, f := range files {
-		if err := writeFileAtomic(f.path, f.data); err != nil {
+		if err := writeStagedFile(root, f); err != nil {
+			return fmt.Errorf("writing %q: %w", f.name, err)
+		}
+	}
+	return nil
+}
+
+func writeStagedFile(root *os.Root, f privateFile) error {
+	out, err := root.OpenFile(f.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(f.data)
+	if err == nil {
+		err = out.Sync()
+	}
+	return errors.Join(err, out.Close())
+}
+
+// moveUnmanagedFiles keeps files the user added to the profile directory: only
+// the imported names are replaced, so anything else moves to the new directory.
+// A name that already resolves there is dropped: on a case-insensitive
+// filesystem an old CA.crt is the previous ca.crt and would replace the new one.
+func moveUnmanagedFiles(from, to string, managed []privateFile) error {
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if slices.ContainsFunc(managed, func(f privateFile) bool { return f.name == e.Name() }) {
+			continue
+		}
+		dst := filepath.Join(to, e.Name())
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := renamePath(filepath.Join(from, e.Name()), dst); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// ensurePrivateDir creates dir with mode 0700. An existing directory keeps its
+// mode, which is the user's choice: everything import puts in it is owner-only.
 func ensurePrivateDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		if err := os.Mkdir(dir, 0o700); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("creating %q: %w", dir, err)
+		}
+		// The umask may have removed owner bits.
+		// #nosec G302 -- a directory needs the owner execute bit; 0700 is owner-only
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("restricting %q: %w", dir, err)
 		}
 	case err != nil:
 		return fmt.Errorf("checking %q: %w", dir, err)
-	case fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir():
-		return fmt.Errorf("refusing to use %q: not a directory (symlinks are not followed)", dir)
-	}
-	// Mkdir is subject to the umask and an existing directory keeps its
-	// mode, so tighten it explicitly.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("restricting %q: %w", dir, err)
+	case !fi.IsDir():
+		return notADirectoryError(dir)
 	}
 	return nil
 }
 
-func checkReplaceable(path string) error {
-	fi, err := os.Lstat(path)
+// checkProfileDir reports whether dir exists, and refuses it when it or one of
+// the files to be replaced is a symlink or otherwise not what import wrote.
+func checkProfileDir(dir string, files []privateFile) (bool, error) {
+	fi, err := os.Lstat(dir)
 	switch {
-	case err == nil && !fi.Mode().IsRegular():
-		return fmt.Errorf("refusing to overwrite %q: not a regular file (symlinks are not followed)", path)
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("checking %q: %w", path, err)
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("checking %q: %w", dir, err)
+	case !fi.IsDir():
+		return false, notADirectoryError(dir)
 	}
-	return nil
+	for _, f := range files {
+		path := filepath.Join(dir, f.name)
+		fi, err := os.Lstat(path)
+		switch {
+		case err == nil && !fi.Mode().IsRegular():
+			return false, fmt.Errorf("refusing to overwrite %q: not a regular file (symlinks are not followed)", path)
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return false, fmt.Errorf("checking %q: %w", path, err)
+		}
+	}
+	return true, nil
 }
 
-func writeFileAtomic(path string, data []byte) (err error) {
-	if err = checkReplaceable(path); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("creating temporary file for %q: %w", path, err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		return fmt.Errorf("writing %q: %w", path, err)
-	}
-	if err = tmp.Sync(); err != nil {
-		return fmt.Errorf("syncing %q: %w", path, err)
-	}
-	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("closing %q: %w", path, err)
-	}
-	if err = os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("replacing %q: %w", path, err)
-	}
-	return nil
+func notADirectoryError(path string) error {
+	return fmt.Errorf("refusing to use %q: not a directory (symlinks are not followed)", path)
 }
 
 type importK8sResult struct {

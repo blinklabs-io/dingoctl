@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,7 @@ func TestBuildTransport_ExpiredClientCertRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for an expired client certificate")
 	}
-	for _, want := range []string{certPath, "expired at", notAfter.Format(time.RFC3339)} {
+	for _, want := range []string{strconv.Quote(certPath), "expired at", notAfter.Format(time.RFC3339)} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}
@@ -136,7 +137,7 @@ func TestBuildTransport_NotYetValidClientCertRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a not-yet-valid client certificate")
 	}
-	for _, want := range []string{certPath, "not valid until", notBefore.Format(time.RFC3339)} {
+	for _, want := range []string{strconv.Quote(certPath), "not valid until", notBefore.Format(time.RFC3339)} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}
@@ -173,7 +174,7 @@ func TestBuildTransport_ExpiryWarning(t *testing.T) {
 			if strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") {
 				t.Errorf("warning is not a single line: %q", got)
 			}
-			for _, want := range []string{"warning:", certPath, notAfter.Format(time.RFC3339)} {
+			for _, want := range []string{"warning:", strconv.Quote(certPath), notAfter.Format(time.RFC3339)} {
 				if !strings.Contains(got, want) {
 					t.Errorf("warning %q does not contain %q", got, want)
 				}
@@ -187,6 +188,28 @@ func TestBuildTransport_ExpiringWithoutWarnWriter(t *testing.T) {
 
 	if _, err := buildTransport(mtlsConfig(certPath, keyPath, nil)); err != nil {
 		t.Fatalf("an expiring but valid certificate must still load: %v", err)
+	}
+}
+
+func TestBuildTransport_CorruptChainCertificateRejected(t *testing.T) {
+	certPath, keyPath := writeClientKeypair(t, testNow.Add(-time.Hour), testNow.Add(90*24*time.Hour))
+	leaf, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("garbage")})
+	if err := os.WriteFile(certPath, append(leaf, corrupt...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = buildTransport(mtlsConfig(certPath, keyPath, nil))
+	if err == nil {
+		t.Fatal("expected an error for a corrupt chain certificate")
+	}
+	for _, want := range []string{strconv.Quote(certPath), "certificate 2 of the chain"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
 	}
 }
 

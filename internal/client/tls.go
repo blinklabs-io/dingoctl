@@ -19,10 +19,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -48,7 +50,7 @@ func buildTransport(cfg Config) (http.RoundTripper, error) {
 	}
 
 	tlsCfg := &tls.Config{
-		InsecureSkipVerify: cfg.Insecure, //nolint:gosec // controlled by --insecure flag
+		InsecureSkipVerify: cfg.Insecure, // #nosec G402 -- off unless the user opts in with --insecure
 		MinVersion:         tls.VersionTLS12,
 	}
 
@@ -121,7 +123,7 @@ func InspectCertificate(leaf *x509.Certificate, now time.Time) CertificateInfo {
 // at path, which for a TLS chain file is the leaf, and reports it as
 // InspectCertificate does.
 func InspectCertificateFile(path string, now time.Time) (CertificateInfo, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return CertificateInfo{}, fmt.Errorf("reading certificate %q: %w", path, err)
 	}
@@ -142,20 +144,34 @@ func InspectCertificateFile(path string, now time.Time) (CertificateInfo, error)
 	}
 }
 
-// checkClientCertValidity rejects a client certificate outside its validity
-// window before any dial: the server would reject it during the handshake
-// with an opaque TLS alert that does not name the local file at fault.
-func checkClientCertValidity(cfg Config, cert tls.Certificate) error {
-	leaf := cert.Leaf
-	if leaf == nil {
-		if len(cert.Certificate) == 0 {
-			return fmt.Errorf("mTLS client certificate %q contains no certificate", cfg.ClientCert)
-		}
-		var err error
-		leaf, err = x509.ParseCertificate(cert.Certificate[0])
+// ParseCertificateChain parses every certificate in pair and returns the leaf.
+// Loading a keypair parses only the leaf, so without this a corrupt
+// intermediate is first noticed by the server, which fails the handshake.
+func ParseCertificateChain(pair tls.Certificate) (*x509.Certificate, error) {
+	var leaf *x509.Certificate
+	for i, der := range pair.Certificate {
+		cert, err := x509.ParseCertificate(der)
 		if err != nil {
-			return fmt.Errorf("parsing mTLS client certificate %q: %w", cfg.ClientCert, err)
+			return nil, fmt.Errorf("parsing certificate %d of the chain: %w", i+1, err)
 		}
+		if i == 0 {
+			leaf = cert
+		}
+	}
+	if leaf == nil {
+		return nil, errors.New("the chain contains no certificate")
+	}
+	return leaf, nil
+}
+
+// checkClientCertValidity rejects an unparsable chain, or a client certificate
+// outside its validity window, before any dial: the server would reject it
+// during the handshake with an opaque TLS alert that does not name the local
+// file at fault.
+func checkClientCertValidity(cfg Config, cert tls.Certificate) error {
+	leaf, err := ParseCertificateChain(cert)
+	if err != nil {
+		return fmt.Errorf("mTLS client certificate %q: %w", cfg.ClientCert, err)
 	}
 	now := time.Now()
 	if cfg.Now != nil {

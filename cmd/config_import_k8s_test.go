@@ -33,6 +33,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +42,9 @@ import (
 	"github.com/blinklabs-io/dingoctl/internal/config"
 	"go.yaml.in/yaml/v3"
 )
+
+// corruptCertPEM is a complete CERTIFICATE block that holds no certificate.
+var corruptCertPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("garbage")})
 
 type testPKI struct {
 	caPEM   []byte
@@ -141,6 +146,7 @@ func setupConfigCmdTest(t *testing.T, format string) *configCmdEnv {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
 	t.Setenv("DINGOCTL_CONFIG", configPath)
+	t.Setenv("DINGOCTL_PROFILE", "")
 
 	prevFlags := globalFlags
 	globalFlags = GlobalFlags{Output: format}
@@ -538,8 +544,11 @@ func TestImportK8s_InvalidMaterialWritesNothing(t *testing.T) {
 		{"client cert with truncated chain", map[string][]byte{"tls.crt": truncatedCert, "tls.key": good.keyPEM, "ca.crt": good.caPEM}, "trailing or truncated PEM data"},
 		{"corrupt CA certificate", map[string][]byte{
 			"tls.crt": good.certPEM, "tls.key": good.keyPEM,
-			"ca.crt": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("garbage")}),
+			"ca.crt": corruptCertPEM,
 		}, "CA bundle certificate 1"},
+		{"corrupt chain certificate", map[string][]byte{
+			"tls.crt": bytes.Join([][]byte{good.certPEM, corruptCertPEM}, nil), "tls.key": good.keyPEM, "ca.crt": good.caPEM,
+		}, "certificate 2 of the chain"},
 		{"expired certificate", tlsSecretData(expired, true), "expired"},
 		{"not yet valid certificate", tlsSecretData(notYetValid, true), "not valid until"},
 	}
@@ -555,6 +564,324 @@ func TestImportK8s_InvalidMaterialWritesNothing(t *testing.T) {
 			assertNoImport(t, env)
 		})
 	}
+}
+
+func TestImportK8s_MalformedPEMWritesNothing(t *testing.T) {
+	good := validPKI(t, "ca")
+	fragments := map[string]string{
+		"truncated block": "-----BEGIN CERTIFICATE-----\nMIIB\n",
+		"broken header":   "-----BEGIN CERTIFICATE\nMIIB\n-----END CERTIFICATE-----\n",
+		"orphan end":      "-----END CERTIFICATE-----\n",
+		// The TLS loader finds a BEGIN line only at the start of a line.
+		"indented block": "  " + string(good.caPEM),
+	}
+	for _, key := range []string{"ca.crt", "tls.crt", "tls.key"} {
+		valid := tlsSecretData(good, true)[key]
+		for name, fragment := range fragments {
+			for position, value := range map[string][]byte{
+				"prefix": bytes.Join([][]byte{[]byte(fragment), valid}, nil),
+				"middle": bytes.Join([][]byte{valid, []byte(fragment), valid}, nil),
+				"suffix": bytes.Join([][]byte{valid, []byte(fragment)}, nil),
+			} {
+				t.Run(key+"/"+name+"/"+position, func(t *testing.T) {
+					env := setupConfigCmdTest(t, "text")
+					data := tlsSecretData(good, true)
+					data[key] = value
+					env.kubectl.objects["secret/client"] = secretJSON(t, "client", data)
+
+					err := executeConfigCmd(nil, "import-k8s", "--secret", "client")
+					if err == nil || !strings.Contains(err.Error(), "malformed, trailing or truncated PEM data") {
+						t.Fatalf("error = %v, want a malformed PEM error", err)
+					}
+					assertNoImport(t, env)
+				})
+			}
+		}
+	}
+}
+
+func TestImportK8s_AcceptsMultiBlockPEM(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	pki := validPKI(t, "ca")
+	other := validPKI(t, "other-ca")
+	params := pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{0x06, 0x01, 0x00}})
+	crlf := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n")) }
+	data := map[string][]byte{
+		"tls.crt": bytes.Join([][]byte{pki.certPEM, pki.caPEM}, []byte("\n\n")),
+		"tls.key": append(params, pki.keyPEM...),
+		"ca.crt":  bytes.Join([][]byte{[]byte("\n \n"), crlf(pki.caPEM), bytes.TrimSpace(other.caPEM)}, nil),
+	}
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", data)
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	for name, want := range data {
+		assertFileContent(t, filepath.Join(env.configDir, "certs", "client", name), want)
+	}
+}
+
+func TestImportK8s_AcceptsAnnotatedPEM(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	pki := validPKI(t, "ca")
+	other := validPKI(t, "other-ca")
+	bag := []byte("Bag Attributes\n    friendlyName: operator\n    localKeyID: 54 69 6D 65\n" +
+		"subject=CN = operator\nissuer=CN = ca\n")
+	opensslText := []byte("Certificate:\n    Data:\n        Version: 3 (0x2)\n        Issuer: CN=other-ca\n")
+	data := map[string][]byte{
+		"tls.crt": bytes.Join([][]byte{bag, pki.certPEM, bag, pki.caPEM}, nil),
+		"tls.key": bytes.Join([][]byte{bag, pki.keyPEM}, nil),
+		"ca.crt": bytes.Join([][]byte{
+			[]byte("# Cluster CA\n"), pki.caPEM, []byte("\n# Other CA\n"), opensslText, other.caPEM, []byte("# end of bundle\n"),
+		}, nil),
+	}
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", data)
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	for name, want := range data {
+		assertFileContent(t, filepath.Join(env.configDir, "certs", "client", name), want)
+	}
+}
+
+func TestImportK8s_RejectsPEMHeaders(t *testing.T) {
+	good := validPKI(t, "ca")
+	for _, key := range []string{"ca.crt", "tls.crt", "tls.key"} {
+		t.Run(key, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			data := tlsSecretData(good, true)
+			block, _ := pem.Decode(data[key])
+			if block == nil {
+				t.Fatal("test material is not PEM")
+			}
+			block.Headers = map[string]string{"Proc-Type": "4,ENCRYPTED", "DEK-Info": "AES-256-CBC,00"}
+			withHeaders := pem.EncodeToMemory(block)
+			if key != "tls.key" {
+				withHeaders = append(slices.Clone(data[key]), withHeaders...)
+			}
+			data[key] = withHeaders
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", data)
+
+			err := executeConfigCmd(nil, "import-k8s", "--secret", "client")
+			if err == nil || !strings.Contains(err.Error(), "has headers") {
+				t.Fatalf("error = %v, want a PEM header error", err)
+			}
+			assertNoImport(t, env)
+		})
+	}
+}
+
+func TestImportK8s_KeepsExistingCertsDirectoryMode(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	certsDir := filepath.Join(env.configDir, "certs")
+	if err := os.Mkdir(certsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Mkdir is subject to the umask.
+	if err := os.Chmod(certsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(validPKI(t, "ca"), true))
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	assertMode(t, certsDir, 0o755)
+	assertMode(t, filepath.Join(certsDir, "client"), 0o700)
+}
+
+func TestImportK8s_HonorsConfigFlag(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	useHomeDefaultConfig(t, config.Default())
+	customDir := filepath.Join(t.TempDir(), "custom")
+	globalFlags.ConfigFile = filepath.Join(customDir, "dingo.yaml")
+	pki := validPKI(t, "ca")
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(pki, true))
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client", "--use"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	keyPath := filepath.Join(customDir, "certs", "client", "tls.key")
+	assertFileContent(t, keyPath, pki.keyPEM)
+	cfg := loadTestConfig(t, globalFlags.ConfigFile)
+	if p := cfg.GetProfile("client"); cfg.CurrentProfile != "client" || p == nil || p.ClientKey != keyPath {
+		t.Errorf("config = %+v, want current profile client using %q", cfg, keyPath)
+	}
+	if err := executeConfigCmd(nil, "check"); err != nil {
+		t.Errorf("check of the imported profile failed: %v", err)
+	}
+}
+
+// failRename makes the listed renamePath calls fail, counting from 1.
+func failRename(t *testing.T, calls ...int) {
+	t.Helper()
+	prev := renamePath
+	t.Cleanup(func() { renamePath = prev })
+	n := 0
+	renamePath = func(from, to string) error {
+		n++
+		if slices.Contains(calls, n) {
+			return errors.New("injected rename failure")
+		}
+		return prev(from, to)
+	}
+}
+
+// assertProfileFiles checks that certs/ holds only the client profile, with
+// exactly the files in want.
+func assertProfileFiles(t *testing.T, env *configCmdEnv, want map[string][]byte) {
+	t.Helper()
+	certsDir := filepath.Join(env.configDir, "certs")
+	for dir, count := range map[string]int{certsDir: 1, filepath.Join(certsDir, "client"): len(want)} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != count {
+			t.Errorf("%s holds %v, want %d entries", dir, entries, count)
+		}
+	}
+	for name, data := range want {
+		assertFileContent(t, filepath.Join(certsDir, "client", name), data)
+	}
+}
+
+func plantProfile(t *testing.T, env *configCmdEnv, files map[string][]byte) string {
+	t.Helper()
+	profileDir := filepath.Join(env.configDir, "certs", "client")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(profileDir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return profileDir
+}
+
+func TestImportK8s_FailedReplacementKeepsPreviousFiles(t *testing.T) {
+	for name, failCall := range map[string]int{"setting aside the previous files": 1, "installing the new files": 2} {
+		t.Run(name, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			first := tlsSecretData(validPKI(t, "ca"), true)
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", first)
+			if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+				t.Fatalf("first import failed: %v", err)
+			}
+			savedConfig, err := os.ReadFile(env.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(validPKI(t, "ca"), true))
+			failRename(t, failCall)
+			err = executeConfigCmd(nil, "import-k8s", "--secret", "client", "--connect", "new.example.com:443")
+			if err == nil || !strings.Contains(err.Error(), "injected rename failure") {
+				t.Fatalf("error = %v, want the injected failure", err)
+			}
+
+			assertProfileFiles(t, env, first)
+			assertFileContent(t, env.configPath, savedConfig)
+		})
+	}
+}
+
+func TestInstallProfileFiles_FailureKeepsPreviousFiles(t *testing.T) {
+	previous := map[string][]byte{"ca.crt": []byte("old ca"), "tls.crt": []byte("old cert"), "tls.key": []byte("old key")}
+	newFiles := []privateFile{
+		{name: "ca.crt", data: []byte("new ca")},
+		{name: "tls.crt", data: []byte("new cert")},
+		{name: "tls.key", data: []byte("new key")},
+	}
+	unwritable := append(slices.Clone(newFiles[:2]), privateFile{name: filepath.Join("absent", "tls.key")})
+	tests := []struct {
+		name   string
+		files  []privateFile
+		commit func() error
+	}{
+		{"writing the last file", unwritable, func() error { return nil }},
+		{"saving the config", newFiles, func() error { return errors.New("config not saved") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			profileDir := plantProfile(t, env, previous)
+
+			if err := installProfileFiles(profileDir, tt.files, tt.commit); err == nil {
+				t.Fatal("expected an error")
+			}
+			assertProfileFiles(t, env, previous)
+		})
+	}
+
+	t.Run("saving the config of a new profile", func(t *testing.T) {
+		env := setupConfigCmdTest(t, "text")
+		profileDir := filepath.Join(env.configDir, "certs", "client")
+		err := installProfileFiles(profileDir, newFiles, func() error { return errors.New("config not saved") })
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		entries, err := os.ReadDir(filepath.Dir(profileDir))
+		if err != nil || len(entries) != 0 {
+			t.Errorf("certs directory holds %v (err: %v), want nothing", entries, err)
+		}
+	})
+}
+
+func TestInstallProfileFiles_FailedRestoreNamesTheBackup(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	profileDir := plantProfile(t, env, map[string][]byte{"tls.key": []byte("old key")})
+	failRename(t, 2, 3)
+
+	err := installProfileFiles(profileDir, []privateFile{{name: "tls.key", data: []byte("new key")}}, func() error { return nil })
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	certsDir := filepath.Join(env.configDir, "certs")
+	entries, readErr := os.ReadDir(certsDir)
+	if readErr != nil || len(entries) != 1 {
+		t.Fatalf("certs directory holds %v (err: %v), want only the kept backup", entries, readErr)
+	}
+	backup := filepath.Join(certsDir, entries[0].Name(), "old")
+	if !strings.Contains(err.Error(), strconv.Quote(backup)) {
+		t.Errorf("error %q does not name the backup %q", err, backup)
+	}
+	assertFileContent(t, filepath.Join(backup, "tls.key"), []byte("old key"))
+}
+
+func TestImportK8s_ReimportKeepsOtherFiles(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	plantProfile(t, env, map[string][]byte{"tls.key": []byte("old key"), "notes.txt": []byte("mine")})
+	want := tlsSecretData(validPKI(t, "ca"), true)
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", want)
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	want["notes.txt"] = []byte("mine")
+	assertProfileFiles(t, env, want)
+}
+
+// The same name in both directories stands in for a case-insensitive
+// filesystem, where looking up CA.crt finds the new ca.crt.
+func TestMoveUnmanagedFiles_KeepsNamesAlreadyInDestination(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	for path, content := range map[string]string{
+		filepath.Join(from, "CA.crt"):    "old",
+		filepath.Join(from, "notes.txt"): "mine",
+		filepath.Join(to, "CA.crt"):      "new",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := moveUnmanagedFiles(from, to, []privateFile{{name: "ca.crt"}}); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, filepath.Join(to, "CA.crt"), []byte("new"))
+	assertFileContent(t, filepath.Join(to, "notes.txt"), []byte("mine"))
 }
 
 func TestImportK8s_RejectsUnsafeProfileNames(t *testing.T) {
@@ -669,6 +996,14 @@ func TestImportK8s_RefusesSymlinks(t *testing.T) {
 	}{
 		{"profile directory", func(t *testing.T, certsDir, outside string) {
 			if err := os.Symlink(outside, filepath.Join(certsDir, "client")); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+		}},
+		{"certs directory", func(t *testing.T, certsDir, outside string) {
+			if err := os.Remove(certsDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, certsDir); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 		}},

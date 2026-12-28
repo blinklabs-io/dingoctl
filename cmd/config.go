@@ -35,7 +35,7 @@ func newConfigCmd() *cobra.Command {
 		Long: `Manage dingoctl configuration and profiles.
 
 Configuration is stored at ~/.config/dingoctl/config.yaml (XDG-compliant).
-You can override the location with DINGOCTL_CONFIG or XDG_CONFIG_HOME.
+You can override the location with --config, DINGOCTL_CONFIG or XDG_CONFIG_HOME.
 
 Profiles let you maintain multiple named configurations and switch between them.
 Each profile can have its own connection settings, TLS configuration, and defaults.`,
@@ -69,7 +69,7 @@ Examples:
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
@@ -117,7 +117,7 @@ Examples:
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
@@ -145,7 +145,7 @@ Examples:
 
 			cfg.SetProfile(profileName, *profile)
 
-			if err := cfg.Save(); err != nil {
+			if err := cfg.SaveTo(selectedConfigPath()); err != nil {
 				return err
 			}
 
@@ -177,7 +177,7 @@ func newConfigListCmd() *cobra.Command {
 Use --verbose to show all settings for each profile.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
@@ -235,9 +235,7 @@ Use --verbose to show all settings for each profile.`,
 
 				if verbose {
 					printer.Println(fmt.Sprintf("%s %s:", marker, name))
-					//nolint:gosec // intentionally rendering the profile config
-					// (including any credential fields) for the user who asked
-					// to view it.
+					// #nosec G117 -- client_key is a file path, not key material, shown to the user who asked for it
 					data, _ := yaml.Marshal(profile)
 					for _, line := range strings.Split(string(data), "\n") {
 						if line != "" {
@@ -269,7 +267,7 @@ The current profile is used by default when no --profile flag is provided.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
@@ -281,7 +279,7 @@ The current profile is used by default when no --profile flag is provided.`,
 
 			cfg.CurrentProfile = profileName
 
-			if err := cfg.Save(); err != nil {
+			if err := cfg.SaveTo(selectedConfigPath()); err != nil {
 				return err
 			}
 
@@ -300,7 +298,7 @@ func newConfigCurrentCmd() *cobra.Command {
 		Long:  `Show the name of the current profile.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			cfg, err := config.Load()
+			cfg, err := config.LoadFrom(selectedConfigPath())
 			if err != nil {
 				return err
 			}
@@ -320,7 +318,7 @@ func newConfigPathCmd() *cobra.Command {
 		Long:  `Show the path to the configuration file.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := GetOutputPrinter()
-			return printer.Print(config.GetConfigPath())
+			return printer.Print(selectedConfigPath())
 		},
 	}
 
