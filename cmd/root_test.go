@@ -200,7 +200,7 @@ func TestRootCmd_ImportCreatesProfileNamedByEnv(t *testing.T) {
 	if err := executeRootCmd("config", "import-k8s", "--secret", "client", "--profile", "newprof"); err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "newprof", "tls.key"), pki.keyPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("newprof"), "tls.key"), pki.keyPEM)
 	if loadTestConfig(t, env.configPath).GetProfile("newprof") == nil {
 		t.Error("profile newprof was not saved")
 	}

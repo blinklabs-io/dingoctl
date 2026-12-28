@@ -123,10 +123,13 @@ dingoctl config import-k8s --secret dingoctl-client -n cardano \
   validated before anything is written. Comments and other text around the PEM
   blocks are kept; a malformed or truncated block, or one with PEM headers such
   as a legacy encrypted key, is rejected.
-- The files go to `certs/<profile>/` next to the config file in use, including
-  one selected with `--config`, with mode `0600`. The profile is set to
-  `tls: true` with `ca_cert`, `client_cert` and `client_key` pointing at them.
-  A kept CA bundle from outside that directory stays where it is.
+- The files go to `certs/<config-file>/<profile>/` next to the config file in
+  use, including one selected with `--config`, with mode `0600`. For example,
+  profile `mainnet` of `config.yaml` uses `certs/config.yaml/mainnet/`, so config
+  files in one directory can hold profiles of the same name. The profile is set
+  to `tls: true` with `ca_cert`, `client_cert` and `client_key` pointing at them.
+  A kept CA bundle from outside `certs/` stays where it is; one from `certs/`
+  is copied into the profile's own directory.
 - The files are replaced together. If the import fails, the previous files are
   kept.
 - The profile defaults to the Secret name. Profile names may contain only

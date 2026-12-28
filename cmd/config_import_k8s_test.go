@@ -138,6 +138,15 @@ type configCmdEnv struct {
 	kubectl    *fakeKubectl
 }
 
+// configCertsDir is the directory holding the imported profiles of configPath.
+func (e *configCmdEnv) configCertsDir() string {
+	return filepath.Join(e.configDir, "certs", "config.yaml")
+}
+
+func (e *configCmdEnv) profileDir(name string) string {
+	return filepath.Join(e.configCertsDir(), name)
+}
+
 // setupConfigCmdTest points the config at a temporary directory and replaces
 // the kubectl runner and output writer. It mutates package globals, so
 // callers must not use t.Parallel().
@@ -296,8 +305,9 @@ func TestImportK8s_SecretViaKubectl(t *testing.T) {
 		t.Errorf("kubectl argv = %q, want %q", env.kubectl.calls, wantArgv)
 	}
 
-	profileDir := filepath.Join(env.configDir, "certs", "dingoctl-client")
+	profileDir := env.profileDir("dingoctl-client")
 	assertMode(t, filepath.Join(env.configDir, "certs"), 0o700)
+	assertMode(t, env.configCertsDir(), 0o700)
 	assertMode(t, profileDir, 0o700)
 	for name, want := range map[string][]byte{"ca.crt": pki.caPEM, "tls.crt": pki.certPEM, "tls.key": pki.keyPEM} {
 		path := filepath.Join(profileDir, name)
@@ -385,7 +395,7 @@ func TestImportK8s_CAConfigMap(t *testing.T) {
 			if !reflect.DeepEqual(env.kubectl.calls, want) {
 				t.Errorf("kubectl argv = %q, want %q", env.kubectl.calls, want)
 			}
-			assertFileContent(t, filepath.Join(env.configDir, "certs", "client", "ca.crt"), server.caPEM)
+			assertFileContent(t, filepath.Join(env.profileDir("client"), "ca.crt"), server.caPEM)
 		})
 	}
 }
@@ -403,7 +413,7 @@ func TestImportK8s_CASecretOverridesSecretCA(t *testing.T) {
 	if len(env.kubectl.calls) != 2 {
 		t.Fatalf("kubectl calls = %q, want two", env.kubectl.calls)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "client", "ca.crt"), server.caPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("client"), "ca.crt"), server.caPEM)
 }
 
 func TestImportK8s_CAFileOverridesKubernetesSources(t *testing.T) {
@@ -422,7 +432,7 @@ func TestImportK8s_CAFileOverridesKubernetesSources(t *testing.T) {
 	if len(env.kubectl.calls) != 1 {
 		t.Errorf("kubectl calls = %q, want only the client Secret", env.kubectl.calls)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "client", "ca.crt"), server.caPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("client"), "ca.crt"), server.caPEM)
 }
 
 func TestImportK8s_MissingCAFails(t *testing.T) {
@@ -480,7 +490,7 @@ func TestImportK8s_FromFileYAMLStringData(t *testing.T) {
 	if len(env.kubectl.calls) != 0 {
 		t.Errorf("kubectl was called for --from-file: %q", env.kubectl.calls)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "client-tls", "tls.key"), pki.keyPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("client-tls"), "tls.key"), pki.keyPEM)
 	if loadTestConfig(t, env.configPath).GetProfile("client-tls") == nil {
 		t.Error("profile was not named after metadata.name")
 	}
@@ -494,7 +504,7 @@ func TestImportK8s_FromStdinJSON(t *testing.T) {
 	if err := executeConfigCmd(bytes.NewReader(manifest), "import-k8s", "--from-file", "-", "--profile", "mainnet"); err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "mainnet", "tls.crt"), pki.certPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("mainnet"), "tls.crt"), pki.certPEM)
 }
 
 func TestImportK8s_StringDataTakesPrecedenceOverData(t *testing.T) {
@@ -518,7 +528,7 @@ func TestImportK8s_StringDataTakesPrecedenceOverData(t *testing.T) {
 	if err := executeConfigCmd(bytes.NewReader(manifest), "import-k8s", "--from-file", "-"); err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
-	assertFileContent(t, filepath.Join(env.configDir, "certs", "client", "tls.key"), pki.keyPEM)
+	assertFileContent(t, filepath.Join(env.profileDir("client"), "tls.key"), pki.keyPEM)
 }
 
 func TestImportK8s_InvalidMaterialWritesNothing(t *testing.T) {
@@ -617,7 +627,7 @@ func TestImportK8s_AcceptsMultiBlockPEM(t *testing.T) {
 		t.Fatalf("import failed: %v", err)
 	}
 	for name, want := range data {
-		assertFileContent(t, filepath.Join(env.configDir, "certs", "client", name), want)
+		assertFileContent(t, filepath.Join(env.profileDir("client"), name), want)
 	}
 }
 
@@ -641,7 +651,7 @@ func TestImportK8s_AcceptsAnnotatedPEM(t *testing.T) {
 		t.Fatalf("import failed: %v", err)
 	}
 	for name, want := range data {
-		assertFileContent(t, filepath.Join(env.configDir, "certs", "client", name), want)
+		assertFileContent(t, filepath.Join(env.profileDir("client"), name), want)
 	}
 }
 
@@ -688,7 +698,8 @@ func TestImportK8s_KeepsExistingCertsDirectoryMode(t *testing.T) {
 		t.Fatalf("import failed: %v", err)
 	}
 	assertMode(t, certsDir, 0o755)
-	assertMode(t, filepath.Join(certsDir, "client"), 0o700)
+	assertMode(t, env.configCertsDir(), 0o700)
+	assertMode(t, env.profileDir("client"), 0o700)
 }
 
 func TestImportK8s_HonorsConfigFlag(t *testing.T) {
@@ -702,7 +713,7 @@ func TestImportK8s_HonorsConfigFlag(t *testing.T) {
 	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client", "--use"); err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
-	keyPath := filepath.Join(customDir, "certs", "client", "tls.key")
+	keyPath := filepath.Join(customDir, "certs", "dingo.yaml", "client", "tls.key")
 	assertFileContent(t, keyPath, pki.keyPEM)
 	cfg := loadTestConfig(t, globalFlags.ConfigFile)
 	if p := cfg.GetProfile("client"); cfg.CurrentProfile != "client" || p == nil || p.ClientKey != keyPath {
@@ -710,6 +721,105 @@ func TestImportK8s_HonorsConfigFlag(t *testing.T) {
 	}
 	if err := executeConfigCmd(nil, "check"); err != nil {
 		t.Errorf("check of the imported profile failed: %v", err)
+	}
+}
+
+// Config files in one directory may name their profiles alike, and an import
+// into one must leave the other's credentials alone.
+func TestImportK8s_SameDirectoryConfigsIsolated(t *testing.T) {
+	type side struct {
+		file, connect, caName, secret string
+		pki                           testPKI
+	}
+	for _, names := range [][2]string{
+		{"cluster-a.yaml", "cluster-b.yaml"},
+		{"config.yaml", "config.yml"},
+	} {
+		t.Run(names[0]+" and "+names[1], func(t *testing.T) {
+			env := setupConfigCmdTest(t, "json")
+			sides := []side{
+				{names[0], "a.example.com:443", "ca-a", "client-a", validPKI(t, "ca-a")},
+				{names[1], "b.example.com:443", "ca-b", "client-b", validPKI(t, "ca-b")},
+			}
+			wantProfile := func(s side) config.Profile {
+				dir := filepath.Join(env.configDir, "certs", s.file, "prod")
+				return config.Profile{
+					Connect:    s.connect,
+					TLS:        true,
+					CACert:     filepath.Join(dir, "ca.crt"),
+					ClientCert: filepath.Join(dir, "tls.crt"),
+					ClientKey:  filepath.Join(dir, "tls.key"),
+					Timeout:    30 * time.Second,
+					Output:     "text",
+				}
+			}
+			saved := map[string][]byte{}
+			for _, s := range sides {
+				globalFlags.ConfigFile = filepath.Join(env.configDir, s.file)
+				env.kubectl.objects["secret/"+s.secret] = secretJSON(t, s.secret, tlsSecretData(s.pki, true))
+				err := executeConfigCmd(nil, "import-k8s", "--secret", s.secret, "--profile", "prod", "--connect", s.connect)
+				if err != nil {
+					t.Fatalf("import into %s failed: %v", s.file, err)
+				}
+				if saved[s.file], err = os.ReadFile(globalFlags.ConfigFile); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, s := range sides {
+				globalFlags.ConfigFile = filepath.Join(env.configDir, s.file)
+				assertFileContent(t, globalFlags.ConfigFile, saved[s.file])
+				p := loadTestConfig(t, globalFlags.ConfigFile).GetProfile("prod")
+				if p == nil {
+					t.Fatalf("%s has no profile prod", s.file)
+				}
+				if want := wantProfile(s); *p != want {
+					t.Errorf("%s profile = %+v, want %+v", s.file, *p, want)
+				}
+				assertFileContent(t, p.CACert, s.pki.caPEM)
+				assertFileContent(t, p.ClientCert, s.pki.certPEM)
+				assertFileContent(t, p.ClientKey, s.pki.keyPEM)
+
+				env.out.Reset()
+				if err := executeConfigCmd(nil, "check", "--profile", "prod"); err != nil {
+					t.Fatalf("check of %s failed: %v", s.file, err)
+				}
+				var res configCheckResult
+				if err := json.Unmarshal(env.out.Bytes(), &res); err != nil {
+					t.Fatalf("decoding check output %q: %v", env.out.String(), err)
+				}
+				if res.Issuer != "CN="+s.caName || res.Connect != s.connect ||
+					res.ClientCert != p.ClientCert || res.Status != checkStatusValid {
+					t.Errorf("check of %s = %+v, want a valid certificate from %s for %s", s.file, res, s.caName, s.connect)
+				}
+			}
+		})
+	}
+}
+
+func TestImportK8s_RejectsConfigPathWithoutFileName(t *testing.T) {
+	sep := string(filepath.Separator)
+	for _, suffix := range []string{sep, sep + ".", sep + ".."} {
+		t.Run(suffix, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(validPKI(t, "ca"), true))
+			absent := filepath.Join(env.configDir, "absent")
+			globalFlags.ConfigFile = absent + suffix
+
+			err := executeConfigCmd(nil, "import-k8s", "--secret", "client")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if _, err := os.Stat(absent); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("config directory created by a refused import (stat err: %v)", err)
+			}
+			assertNoImport(t, env)
+		})
+	}
+	for _, path := range []string{"", ".", "..", sep, "dir" + sep} {
+		if dir, err := managedProfileDir(path, "client"); err == nil {
+			t.Errorf("managedProfileDir(%q) = %q, want an error", path, dir)
+		}
 	}
 }
 
@@ -728,12 +838,14 @@ func failRename(t *testing.T, calls ...int) {
 	}
 }
 
-// assertProfileFiles checks that certs/ holds only the client profile, with
-// exactly the files in want.
+// assertProfileFiles checks that certs/ holds only the config file's directory
+// and that one only the client profile, with exactly the files in want.
 func assertProfileFiles(t *testing.T, env *configCmdEnv, want map[string][]byte) {
 	t.Helper()
-	certsDir := filepath.Join(env.configDir, "certs")
-	for dir, count := range map[string]int{certsDir: 1, filepath.Join(certsDir, "client"): len(want)} {
+	profileDir := env.profileDir("client")
+	for dir, count := range map[string]int{
+		filepath.Join(env.configDir, "certs"): 1, env.configCertsDir(): 1, profileDir: len(want),
+	} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -743,13 +855,13 @@ func assertProfileFiles(t *testing.T, env *configCmdEnv, want map[string][]byte)
 		}
 	}
 	for name, data := range want {
-		assertFileContent(t, filepath.Join(certsDir, "client", name), data)
+		assertFileContent(t, filepath.Join(profileDir, name), data)
 	}
 }
 
 func plantProfile(t *testing.T, env *configCmdEnv, files map[string][]byte) string {
 	t.Helper()
-	profileDir := filepath.Join(env.configDir, "certs", "client")
+	profileDir := env.profileDir("client")
 	if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -818,7 +930,7 @@ func TestInstallProfileFiles_FailureKeepsPreviousFiles(t *testing.T) {
 
 	t.Run("saving the config of a new profile", func(t *testing.T) {
 		env := setupConfigCmdTest(t, "text")
-		profileDir := filepath.Join(env.configDir, "certs", "client")
+		profileDir := env.profileDir("client")
 		err := installProfileFiles(profileDir, newFiles, func() error { return errors.New("config not saved") })
 		if err == nil {
 			t.Fatal("expected an error")
@@ -839,7 +951,7 @@ func TestInstallProfileFiles_FailedRestoreNamesTheBackup(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	certsDir := filepath.Join(env.configDir, "certs")
+	certsDir := env.configCertsDir()
 	entries, readErr := os.ReadDir(certsDir)
 	if readErr != nil || len(entries) != 1 {
 		t.Fatalf("certs directory holds %v (err: %v), want only the kept backup", entries, readErr)
@@ -997,7 +1109,16 @@ func TestImportK8s_RefusesSymlinks(t *testing.T) {
 		plant func(t *testing.T, certsDir, outside string)
 	}{
 		{"profile directory", func(t *testing.T, certsDir, outside string) {
-			if err := os.Symlink(outside, filepath.Join(certsDir, "client")); err != nil {
+			configCertsDir := filepath.Join(certsDir, "config.yaml")
+			if err := os.Mkdir(configCertsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(configCertsDir, "client")); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+		}},
+		{"config certs directory", func(t *testing.T, certsDir, outside string) {
+			if err := os.Symlink(outside, filepath.Join(certsDir, "config.yaml")); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 		}},
@@ -1010,8 +1131,8 @@ func TestImportK8s_RefusesSymlinks(t *testing.T) {
 			}
 		}},
 		{"key file", func(t *testing.T, certsDir, outside string) {
-			profileDir := filepath.Join(certsDir, "client")
-			if err := os.Mkdir(profileDir, 0o700); err != nil {
+			profileDir := filepath.Join(certsDir, "config.yaml", "client")
+			if err := os.MkdirAll(profileDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(filepath.Join(outside, "victim"), filepath.Join(profileDir, "tls.key")); err != nil {
@@ -1046,7 +1167,7 @@ func TestImportK8s_RefusesSymlinks(t *testing.T) {
 			if len(entries) != 1 {
 				t.Errorf("files written outside the config directory: %v", entries)
 			}
-			if _, err := os.Lstat(filepath.Join(certsDir, "client", "ca.crt")); !errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Lstat(filepath.Join(env.profileDir("client"), "ca.crt")); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("ca.crt written before the refusal (stat err: %v)", err)
 			}
 			if _, err := os.Stat(env.configPath); !errors.Is(err, fs.ErrNotExist) {
@@ -1066,7 +1187,7 @@ func TestImportK8s_ReimportReplacesFiles(t *testing.T) {
 			t.Fatalf("import failed: %v", err)
 		}
 	}
-	profileDir := filepath.Join(env.configDir, "certs", "client")
+	profileDir := env.profileDir("client")
 	assertFileContent(t, filepath.Join(profileDir, "tls.key"), second.keyPEM)
 	entries, err := os.ReadDir(profileDir)
 	if err != nil {
@@ -1087,7 +1208,7 @@ func TestImportK8s_OutputFormats(t *testing.T) {
 				t.Fatalf("import failed: %v", err)
 			}
 			out := env.out.String()
-			for _, want := range []string{"client", "operator", "CN=cluster-ca", filepath.Join("certs", "client", "tls.key")} {
+			for _, want := range []string{"client", "operator", "CN=cluster-ca", filepath.Join("certs", "config.yaml", "client", "tls.key")} {
 				if !strings.Contains(out, want) {
 					t.Errorf("%s output %q does not contain %q", format, out, want)
 				}
@@ -1131,7 +1252,7 @@ func TestImportK8s_ReimportKeepsManagedCA(t *testing.T) {
 			assertProfileFiles(t, env, map[string][]byte{
 				"ca.crt": cluster.caPEM, "tls.crt": renewed.certPEM, "tls.key": renewed.keyPEM,
 			})
-			want := filepath.Join(env.configDir, "certs", "client", "ca.crt")
+			want := filepath.Join(env.profileDir("client"), "ca.crt")
 			assertMode(t, want, 0o600)
 			if p := loadTestConfig(t, env.configPath).GetProfile("client"); p == nil || p.CACert != want {
 				t.Errorf("profile = %+v, want ca_cert %q", p, want)
@@ -1202,6 +1323,72 @@ func TestImportK8s_ReimportKeepsExternalCAPath(t *testing.T) {
 	}
 }
 
+func TestImportK8s_CopiedConfigDecouplesManagedCA(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	clusterA := importWithClusterCA(t, env)
+
+	configB := filepath.Join(env.configDir, "cluster-b.yaml")
+	rawA, err := os.ReadFile(env.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configB, rawA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Importing into the copied config without --ca-* must copy the kept CA
+	// into cluster-b.yaml's own directory so a later CA change on config.yaml
+	// cannot alter cluster-b.yaml's trust bundle.
+	globalFlags.ConfigFile = configB
+	renewedB := validPKI(t, "clients-b")
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(renewedB, true))
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import into copied config failed: %v", err)
+	}
+
+	globalFlags.ConfigFile = ""
+	clusterA2 := validPKI(t, "cluster-ca-2")
+	env.kubectl.objects["configmap/trust-2"] = configMapJSON(t, "trust-2", map[string]string{"ca.crt": string(clusterA2.caPEM)}, nil)
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client", "--ca-configmap", "trust-2"); err != nil {
+		t.Fatalf("CA replacement on original config failed: %v", err)
+	}
+
+	wantCA := filepath.Join(env.configDir, "certs", "cluster-b.yaml", "client", "ca.crt")
+	if p := loadTestConfig(t, configB).GetProfile("client"); p == nil || p.CACert != wantCA {
+		t.Fatalf("copied config profile = %+v, want ca_cert %q", p, wantCA)
+	}
+	assertFileContent(t, wantCA, clusterA.caPEM)
+}
+
+func TestIsUnderDir_RelativeAndSymlinkPaths(t *testing.T) {
+	base := t.TempDir()
+	certs := filepath.Join(base, "certs")
+	prof := filepath.Join(certs, "config.yaml", "client")
+	if err := os.MkdirAll(prof, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(base, "external.pem")
+	insideFile := filepath.Join(prof, "ca.crt")
+
+	t.Chdir(filepath.Join(certs, "config.yaml"))
+	if !isUnderDir(filepath.Join("client", "ca.crt"), certs) {
+		t.Error("relative path inside certs reported as outside")
+	}
+	t.Chdir(certs)
+	if isUnderDir(filepath.Join("..", "external.pem"), certs) {
+		t.Error("relative ../external.pem reported as inside certs")
+	}
+	if !isUnderDir(insideFile, certs) || isUnderDir(outsideFile, certs) {
+		t.Error("absolute path classification wrong")
+	}
+	link := filepath.Join(base, "prof-link")
+	if err := os.Symlink(prof, link); err == nil {
+		if !isUnderDir(filepath.Join(link, "ca.crt"), certs) {
+			t.Error("symlink into certs reported as outside")
+		}
+	}
+}
+
 func TestImportK8s_ReimportReplacesCA(t *testing.T) {
 	requested := validPKI(t, "requested-ca")
 	caFile := filepath.Join(t.TempDir(), "requested.pem")
@@ -1238,7 +1425,7 @@ func TestImportK8s_ReimportReplacesCA(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			env := setupConfigCmdTest(t, "text")
 			importWithClusterCA(t, env)
-			caPath := filepath.Join(env.configDir, "certs", "client", "ca.crt")
+			caPath := filepath.Join(env.profileDir("client"), "ca.crt")
 			if tt.spoil != nil {
 				tt.spoil(t, env, caPath)
 			}

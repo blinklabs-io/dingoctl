@@ -133,10 +133,11 @@ needed when dialing an address the certificate does not list, such as
 name unless the flag is given; an empty value clears it.
 
 The certificate, key and CA bundle are validated, then written with mode 0600
-to certs/<profile>/ next to the config file (see --config), and the profile is
-updated to use them. Comments and other text around the PEM blocks are kept,
-but a malformed or truncated block, or one with PEM headers, is rejected. If
-the import fails, the profile's previous files are kept.
+to certs/<config-file>/<profile>/ next to the config file (see --config), such
+as certs/config.yaml/mainnet/, and the profile is updated to use them. Comments
+and other text around the PEM blocks are kept, but a malformed or truncated
+block, or one with PEM headers, is rejected. If the import fails, the profile's
+previous files are kept.
 
 Profile names may contain only lowercase letters, digits, '-' and '_'. A
 Secret name containing '.' therefore needs an explicit --profile.
@@ -218,11 +219,10 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		return err
 	}
 
-	configDir, err := filepath.Abs(filepath.Dir(configPath))
+	profileDir, err := managedProfileDir(configPath, profileName)
 	if err != nil {
-		return fmt.Errorf("resolving config directory: %w", err)
+		return err
 	}
-	profileDir := filepath.Join(configDir, certsDirName, profileName)
 	caPath := filepath.Join(profileDir, importedCAFile)
 	certPath := filepath.Join(profileDir, importedCertFile)
 	keyPath := filepath.Join(profileDir, importedKeyFile)
@@ -240,11 +240,12 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		{name: importedCertFile, data: certPEM},
 		{name: importedKeyFile, data: keyPEM},
 	}
+	certsRoot := filepath.Dir(filepath.Dir(profileDir))
 	var caPEM []byte
 	if !caSourceRequested(cmd) {
 		caPEM = readUsableCABundle(profile.CACert)
 	}
-	if caPEM != nil && !isInDir(profile.CACert, profileDir) {
+	if caPEM != nil && !isUnderDir(profile.CACert, certsRoot) {
 		caPath = profile.CACert
 	} else {
 		if caPEM == nil {
@@ -292,6 +293,27 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		ClientCert: certPath,
 		ClientKey:  keyPath,
 	})
+}
+
+// managedProfileDir returns the directory import writes a profile's files to:
+// certs/<config-file>/<profile> next to the config file. The whole file name,
+// extension included, is part of the path because config files in one directory
+// may hold profiles of the same name.
+func managedProfileDir(configPath, profileName string) (string, error) {
+	if configPath == "" ||
+		slices.Contains([]string{".", "..", string(filepath.Separator)}, filepath.Base(configPath)) ||
+		os.IsPathSeparator(configPath[len(configPath)-1]) {
+		return "", fmt.Errorf("config path %q does not name a file", configPath)
+	}
+	absConfigPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", fmt.Errorf("resolving config path: %w", err)
+	}
+	configDir, configBase := filepath.Dir(absConfigPath), filepath.Base(absConfigPath)
+	if absConfigPath == configDir || slices.Contains([]string{".", ".."}, configBase) {
+		return "", fmt.Errorf("config path %q does not name a file", configPath)
+	}
+	return filepath.Join(configDir, certsDirName, configBase, profileName), nil
 }
 
 func validateImportFlags(cmd *cobra.Command, opts importK8sOptions) error {
@@ -353,15 +375,36 @@ func readUsableCABundle(path string) []byte {
 	return data
 }
 
-// isInDir reports whether the file at path is directly in dir. It compares the
-// directories themselves, since one directory can be spelled several ways.
-func isInDir(path, dir string) bool {
-	parent, err := os.Stat(filepath.Dir(path))
+// isUnderDir reports whether path lies inside root (at any depth). It resolves
+// relative paths and symlinks on the parent directory and compares directory
+// inodes so alternate spellings or casing match the filesystem.
+func isUnderDir(path, root string) bool {
+	if path == "" {
+		return false
+	}
+	want, err := os.Stat(root)
 	if err != nil {
 		return false
 	}
-	want, err := os.Stat(dir)
-	return err == nil && os.SameFile(parent, want)
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	cur, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if err != nil {
+		cur = filepath.Dir(absPath)
+	}
+	for {
+		info, err := os.Stat(cur)
+		if err == nil && os.SameFile(info, want) {
+			return true
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return false
+		}
+		cur = next
+	}
 }
 
 func isK8sSubdomain(name string) bool {
@@ -372,7 +415,7 @@ func isK8sSubdomain(name string) bool {
 // config round-trip and form a single path segment. The config loader splits
 // keys on '.' and lowercases them, so "a.b" or "Prod" would save a config
 // that no longer loads; the same set also rules out "..", separators and NUL
-// in the certs/<profile> directory.
+// in the certs/<config-file>/<profile> directory.
 func validateProfileName(name string) error {
 	if name == "" {
 		return errors.New("profile name must not be empty")
@@ -657,18 +700,24 @@ type privateFile struct {
 // renamePath is replaced in tests to fail a chosen step of the directory swap.
 var renamePath = os.Rename
 
-// installProfileFiles replaces profileDir with a directory holding files, then
-// runs commit. The CA, certificate and key are only usable as a set, so they
-// are staged together and swapped in as one directory; if any step up to and
-// including commit fails, the previous directory is put back. Symlinks are
-// refused so the key cannot be written outside the config directory.
+// installProfileFiles replaces profileDir, a path from managedProfileDir, with
+// a directory holding files, then runs commit. The CA, certificate and key are
+// only usable as a set, so they are staged together and swapped in as one
+// directory; if any step up to and including commit fails, the previous
+// directory is put back. Symlinks are refused so the key cannot be written
+// outside the config directory.
 func installProfileFiles(profileDir string, files []privateFile, commit func() error) (err error) {
-	parent := filepath.Dir(profileDir)
-	if err := os.MkdirAll(filepath.Dir(parent), 0o750); err != nil {
+	configCertsDir := filepath.Dir(profileDir)
+	certsRoot := filepath.Dir(configCertsDir)
+	if err := os.MkdirAll(filepath.Dir(certsRoot), 0o750); err != nil {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
-	if err := ensurePrivateDir(parent); err != nil {
-		return err
+	// Outermost first: checking the inner directory follows a symlink in the
+	// outer one.
+	for _, dir := range []string{certsRoot, configCertsDir} {
+		if err := ensurePrivateDir(dir); err != nil {
+			return err
+		}
 	}
 	hadPrevious, err := checkProfileDir(profileDir, files)
 	if err != nil {
@@ -678,7 +727,7 @@ func installProfileFiles(profileDir string, files []privateFile, commit func() e
 	// Staging and backup both live in a new owner-only directory with an
 	// unpredictable name, so neither path can be a planted symlink. The
 	// leading '.' cannot collide with a profile name.
-	work, err := os.MkdirTemp(parent, "."+filepath.Base(profileDir)+".tmp-*")
+	work, err := os.MkdirTemp(configCertsDir, "."+filepath.Base(profileDir)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("creating staging directory: %w", err)
 	}
@@ -799,11 +848,22 @@ func moveUnmanagedFiles(from, to string, managed []privateFile) error {
 
 // ensurePrivateDir creates dir with mode 0700. An existing directory keeps its
 // mode, which is the user's choice: everything import puts in it is owner-only.
+// Only dir itself is checked for being a symlink, so the caller must have
+// checked its parent, and a missing parent is an error.
 func ensurePrivateDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				fi, statErr := os.Lstat(dir)
+				if statErr == nil && fi.IsDir() {
+					return nil
+				}
+				if statErr == nil {
+					return notADirectoryError(dir)
+				}
+			}
 			return fmt.Errorf("creating %q: %w", dir, err)
 		}
 		// The umask may have removed owner bits.
