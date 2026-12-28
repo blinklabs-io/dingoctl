@@ -336,6 +336,8 @@ func getProfileField(p *config.Profile, key string) (string, error) {
 		return strconv.FormatBool(p.Insecure), nil
 	case "ca_cert", "ca-cert":
 		return p.CACert, nil
+	case "server_name", "server-name":
+		return p.ServerName, nil
 	case "client_cert", "client-cert":
 		return p.ClientCert, nil
 	case "client_key", "client-key":
@@ -360,6 +362,8 @@ func setProfileField(p *config.Profile, key, value string) error {
 		p.Insecure = value == "true" || value == "1"
 	case "ca_cert", "ca-cert":
 		p.CACert = value
+	case "server_name", "server-name":
+		p.ServerName = value
 	case "client_cert", "client-cert":
 		p.ClientCert = value
 	case "client_key", "client-key":
@@ -395,7 +399,7 @@ var _ output.TableWriter = profileListResult{}
 // TableHeader returns the column names for the profile list table.
 func (r profileListResult) TableHeader() []string {
 	if r.verbose {
-		return []string{"current", "name", "connect", "tls", "insecure", "ca_cert", "client_cert", "client_key", "timeout", "output"}
+		return []string{"current", "name", "connect", "tls", "insecure", "ca_cert", "server_name", "client_cert", "client_key", "timeout", "output"}
 	}
 	return []string{"current", "name", "connect"}
 }
@@ -417,6 +421,7 @@ func (r profileListResult) TableRows() [][]string {
 				strconv.FormatBool(info.Profile.TLS),
 				strconv.FormatBool(info.Profile.Insecure),
 				info.Profile.CACert,
+				info.Profile.ServerName,
 				info.Profile.ClientCert,
 				info.Profile.ClientKey,
 				info.Profile.Timeout.String(),

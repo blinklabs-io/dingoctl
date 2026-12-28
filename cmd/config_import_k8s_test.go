@@ -926,6 +926,8 @@ func TestImportK8s_RejectsInvalidFlagValues(t *testing.T) {
 		{"ca-secret with slash", []string{"--secret", "client", "--ca-secret", "a/b"}},
 		{"ca-key with slash", []string{"--secret", "client", "--ca-key", "a/b"}},
 		{"connect without port", []string{"--secret", "client", "--connect", "bark.example.com"}},
+		{"server name with port", []string{"--secret", "client", "--server-name", "node.cardano.svc:3003"}},
+		{"wildcard server name", []string{"--secret", "client", "--server-name", "*.cardano.svc"}},
 		{"secret and from-file", []string{"--secret", "client", "--from-file", "x.yaml"}},
 		{"neither secret nor from-file", nil},
 		{"two CA sources", []string{"--secret", "client", "--ca-file", "ca.pem", "--ca-configmap", "trust"}},
@@ -1097,5 +1099,186 @@ func TestImportK8s_OutputFormats(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// importWithClusterCA creates profile "client" the way a two-CA deployment
+// does: the cluster CA from a ConfigMap, the client Secret from the clients CA.
+func importWithClusterCA(t *testing.T, env *configCmdEnv, args ...string) testPKI {
+	t.Helper()
+	cluster := validPKI(t, "cluster-ca")
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(validPKI(t, "clients-ca"), true))
+	env.kubectl.objects["configmap/trust"] = configMapJSON(t, "trust", map[string]string{"ca.crt": string(cluster.caPEM)}, nil)
+	args = append([]string{"import-k8s", "--secret", "client", "--ca-configmap", "trust"}, args...)
+	if err := executeConfigCmd(nil, args...); err != nil {
+		t.Fatalf("first import failed: %v", err)
+	}
+	return cluster
+}
+
+func TestImportK8s_ReimportKeepsManagedCA(t *testing.T) {
+	for _, withCA := range []bool{true, false} {
+		t.Run("Secret with ca.crt "+strconv.FormatBool(withCA), func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			cluster := importWithClusterCA(t, env)
+
+			renewed := validPKI(t, "clients-ca")
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(renewed, withCA))
+			if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+				t.Fatalf("re-import failed: %v", err)
+			}
+
+			assertProfileFiles(t, env, map[string][]byte{
+				"ca.crt": cluster.caPEM, "tls.crt": renewed.certPEM, "tls.key": renewed.keyPEM,
+			})
+			want := filepath.Join(env.configDir, "certs", "client", "ca.crt")
+			assertMode(t, want, 0o600)
+			if p := loadTestConfig(t, env.configPath).GetProfile("client"); p == nil || p.CACert != want {
+				t.Errorf("profile = %+v, want ca_cert %q", p, want)
+			}
+		})
+	}
+}
+
+// A CA the user put beside the imported files moves into the managed name.
+func TestImportK8s_ReimportKeepsCAUnderAnotherNameInProfileDir(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	importWithClusterCA(t, env)
+	mine := validPKI(t, "my-ca")
+	profileDir := plantProfile(t, env, map[string][]byte{"mine.pem": mine.caPEM})
+	setProfileCA(t, env, filepath.Join(profileDir, "mine.pem"))
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("re-import failed: %v", err)
+	}
+	assertFileContent(t, filepath.Join(profileDir, "ca.crt"), mine.caPEM)
+	assertFileContent(t, filepath.Join(profileDir, "mine.pem"), mine.caPEM)
+	want := filepath.Join(profileDir, "ca.crt")
+	if p := loadTestConfig(t, env.configPath).GetProfile("client"); p == nil || p.CACert != want {
+		t.Errorf("profile = %+v, want ca_cert %q", p, want)
+	}
+}
+
+func setProfileCA(t *testing.T, env *configCmdEnv, path string) {
+	t.Helper()
+	cfg := loadTestConfig(t, env.configPath)
+	p := cfg.Profiles["client"]
+	p.CACert = path
+	cfg.SetProfile("client", p)
+	if err := cfg.SaveTo(env.configPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportK8s_ReimportKeepsExternalCAPath(t *testing.T) {
+	env := setupConfigCmdTest(t, "json")
+	cluster := validPKI(t, "cluster-ca")
+	external := filepath.Join(t.TempDir(), "cluster.pem")
+	if err := os.WriteFile(external, cluster.caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.SetProfile("client", config.Profile{Connect: "node.example.com:443", TLS: true, CACert: external})
+	if err := cfg.SaveTo(env.configPath); err != nil {
+		t.Fatal(err)
+	}
+	pki := validPKI(t, "clients-ca")
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(pki, true))
+
+	if err := executeConfigCmd(nil, "import-k8s", "--secret", "client"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	assertProfileFiles(t, env, map[string][]byte{"tls.crt": pki.certPEM, "tls.key": pki.keyPEM})
+	assertFileContent(t, external, cluster.caPEM)
+	if p := loadTestConfig(t, env.configPath).GetProfile("client"); p == nil || p.CACert != external {
+		t.Errorf("profile = %+v, want ca_cert %q", p, external)
+	}
+	var res importK8sResult
+	if err := json.Unmarshal(env.out.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.CACert != external {
+		t.Errorf("reported ca_cert = %q, want %q", res.CACert, external)
+	}
+}
+
+func TestImportK8s_ReimportReplacesCA(t *testing.T) {
+	requested := validPKI(t, "requested-ca")
+	caFile := filepath.Join(t.TempDir(), "requested.pem")
+	if err := os.WriteFile(caFile, requested.caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clients := validPKI(t, "clients-ca")
+	tests := []struct {
+		name string
+		args []string
+		// spoil, when set, makes the profile's CA bundle unusable first.
+		spoil func(t *testing.T, env *configCmdEnv, caPath string)
+		want  []byte
+	}{
+		{name: "ca-file", args: []string{"--ca-file", caFile}, want: requested.caPEM},
+		{name: "ca-secret", args: []string{"--ca-secret", "new-ca"}, want: requested.caPEM},
+		{name: "ca-configmap", args: []string{"--ca-configmap", "new-trust"}, want: requested.caPEM},
+		{name: "ca-key names the Secret's own CA", args: []string{"--ca-key", "ca.crt"}, want: clients.caPEM},
+		{name: "existing bundle is missing", spoil: func(t *testing.T, _ *configCmdEnv, caPath string) {
+			if err := os.Remove(caPath); err != nil {
+				t.Fatal(err)
+			}
+		}, want: clients.caPEM},
+		{name: "existing bundle holds no certificate", spoil: func(t *testing.T, _ *configCmdEnv, caPath string) {
+			if err := os.WriteFile(caPath, []byte("junk"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: clients.caPEM},
+		{name: "profile names no bundle", spoil: func(t *testing.T, env *configCmdEnv, _ string) {
+			setProfileCA(t, env, "")
+		}, want: clients.caPEM},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupConfigCmdTest(t, "text")
+			importWithClusterCA(t, env)
+			caPath := filepath.Join(env.configDir, "certs", "client", "ca.crt")
+			if tt.spoil != nil {
+				tt.spoil(t, env, caPath)
+			}
+			env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(clients, true))
+			env.kubectl.objects["secret/new-ca"] = secretJSON(t, "new-ca", map[string][]byte{"ca.crt": requested.caPEM})
+			env.kubectl.objects["configmap/new-trust"] = configMapJSON(t, "new-trust", map[string]string{"ca.crt": string(requested.caPEM)}, nil)
+
+			if err := executeConfigCmd(nil, append([]string{"import-k8s", "--secret", "client"}, tt.args...)...); err != nil {
+				t.Fatalf("re-import failed: %v", err)
+			}
+			assertFileContent(t, caPath, tt.want)
+			if p := loadTestConfig(t, env.configPath).GetProfile("client"); p == nil || p.CACert != caPath {
+				t.Errorf("profile = %+v, want ca_cert %q", p, caPath)
+			}
+		})
+	}
+}
+
+func TestImportK8s_ServerName(t *testing.T) {
+	env := setupConfigCmdTest(t, "text")
+	importWithClusterCA(t, env, "--connect", "127.0.0.1:3003", "--server-name", "dingo-node.cardano.svc")
+	if out := env.out.String(); !strings.Contains(out, "Server name: dingo-node.cardano.svc") {
+		t.Errorf("output %q does not report the server name", out)
+	}
+	steps := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"kept without the flag", nil, "dingo-node.cardano.svc"},
+		{"replaced", []string{"--server-name", "10.0.0.7"}, "10.0.0.7"},
+		{"cleared", []string{"--server-name", ""}, ""},
+	}
+	for _, step := range steps {
+		if err := executeConfigCmd(nil, append([]string{"import-k8s", "--secret", "client"}, step.args...)...); err != nil {
+			t.Fatalf("%s: import failed: %v", step.name, err)
+		}
+		p := loadTestConfig(t, env.configPath).GetProfile("client")
+		if p == nil || p.ServerName != step.want || p.Connect != "127.0.0.1:3003" {
+			t.Errorf("%s: profile = %+v, want server_name %q", step.name, p, step.want)
+		}
 	}
 }

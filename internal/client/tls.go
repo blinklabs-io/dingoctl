@@ -52,6 +52,7 @@ func buildTransport(cfg Config) (http.RoundTripper, error) {
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: cfg.Insecure, // #nosec G402 -- off unless the user opts in with --insecure
 		MinVersion:         tls.VersionTLS12,
+		ServerName:         cfg.ServerName, // empty: the transport uses the dialed host
 	}
 
 	if cfg.CACert != "" {

@@ -34,6 +34,9 @@ type Config struct {
 	// CACert is the optional path to a PEM CA certificate for server
 	// verification.  When empty the system certificate pool is used.
 	CACert string
+	// ServerName is the name the server certificate is verified against.
+	// When empty the host in Address is used.
+	ServerName string
 	// ClientCert and ClientKey are the paths to a PEM certificate/key pair
 	// used for mutual TLS (mTLS).  Both must be set together.
 	ClientCert string

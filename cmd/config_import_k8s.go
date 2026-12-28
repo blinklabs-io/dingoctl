@@ -95,6 +95,7 @@ type importK8sOptions struct {
 	caKey       string
 	profile     string
 	connect     string
+	serverName  string
 	use         bool
 }
 
@@ -119,9 +120,17 @@ func newConfigImportK8sCmd() *cobra.Command {
 		Long: `Import an mTLS profile from a Kubernetes TLS Secret.
 
 The Secret must hold tls.crt and tls.key. The server CA bundle is taken from
---ca-file, --ca-secret or --ca-configmap when given, otherwise from the
-Secret's own ca.crt (see --ca-key). The Secret is read with kubectl, or from
-a YAML or JSON manifest with --from-file.
+--ca-file, --ca-secret or --ca-configmap when given. Otherwise an existing
+profile keeps the CA bundle it has, because the Secret's own ca.crt is the CA
+that issued the client certificate, which need not be the one that issued the
+server's. A profile without a usable CA bundle takes the Secret's ca.crt. Pass
+--ca-key to take the bundle from that key of the Secret regardless. The Secret
+is read with kubectl, or from a YAML or JSON manifest with --from-file.
+
+--server-name sets the name the server certificate is verified against. It is
+needed when dialing an address the certificate does not list, such as
+127.0.0.1 through kubectl port-forward. An existing profile keeps its server
+name unless the flag is given; an empty value clears it.
 
 The certificate, key and CA bundle are validated, then written with mode 0600
 to certs/<profile>/ next to the config file (see --config), and the profile is
@@ -135,6 +144,7 @@ Secret name containing '.' therefore needs an explicit --profile.
 Examples:
   dingoctl config import-k8s --secret dingoctl-client -n dingo --connect bark.example.com:443
   dingoctl config import-k8s --secret dingoctl-client --ca-configmap cluster-ca-bundle --use
+  dingoctl config import-k8s --secret dingoctl-client --connect 127.0.0.1:3003 --server-name dingo-node.cardano.svc
   kubectl get secret dingoctl-client -o yaml | dingoctl config import-k8s --from-file - --profile mainnet`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -154,6 +164,7 @@ Examples:
 	f.StringVar(&opts.caKey, "ca-key", defaultCAKey, "data key of the CA bundle in the Secret or ConfigMap")
 	f.StringVar(&opts.profile, "profile", "", "profile to create or update (default: the Secret name)")
 	f.StringVar(&opts.connect, "connect", "", "Bark endpoint host:port (default: keep the profile's, or "+defaultImportAddr+" for a new profile)")
+	f.StringVar(&opts.serverName, "server-name", "", "name to verify the server certificate against (default: keep the profile's, or the --connect host)")
 	f.BoolVar(&opts.use, "use", false, "make the imported profile the current profile")
 
 	cmd.MarkFlagsMutuallyExclusive("secret", "from-file")
@@ -202,12 +213,7 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 	if err != nil {
 		return err
 	}
-	caPEM, err := resolveCABundle(cmd.Context(), opts, secret)
-	if err != nil {
-		return err
-	}
-
-	leaf, err := validateImportedPEM(certPEM, keyPEM, caPEM)
+	leaf, err := validateClientPEM(certPEM, keyPEM)
 	if err != nil {
 		return err
 	}
@@ -229,8 +235,35 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 	if existing, ok := cfg.Profiles[profileName]; ok {
 		profile = existing
 	}
+
+	files := []privateFile{
+		{name: importedCertFile, data: certPEM},
+		{name: importedKeyFile, data: keyPEM},
+	}
+	var caPEM []byte
+	if !caSourceRequested(cmd) {
+		caPEM = readUsableCABundle(profile.CACert)
+	}
+	if caPEM != nil && !isInDir(profile.CACert, profileDir) {
+		caPath = profile.CACert
+	} else {
+		if caPEM == nil {
+			caPEM, err = resolveCABundle(cmd.Context(), opts, secret)
+			if err != nil {
+				return err
+			}
+			if err := validateCABundle(caPEM); err != nil {
+				return err
+			}
+		}
+		files = append(files, privateFile{name: importedCAFile, data: caPEM})
+	}
+
 	if opts.connect != "" {
 		profile.Connect = opts.connect
+	}
+	if cmd.Flags().Changed("server-name") {
+		profile.ServerName = opts.serverName
 	}
 	profile.TLS = true
 	profile.Insecure = false
@@ -242,11 +275,7 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 	if opts.use {
 		cfg.CurrentProfile = profileName
 	}
-	err = installProfileFiles(profileDir, []privateFile{
-		{name: importedCAFile, data: caPEM},
-		{name: importedCertFile, data: certPEM},
-		{name: importedKeyFile, data: keyPEM},
-	}, func() error { return cfg.SaveTo(configPath) })
+	err = installProfileFiles(profileDir, files, func() error { return cfg.SaveTo(configPath) })
 	if err != nil {
 		return err
 	}
@@ -259,6 +288,7 @@ func runConfigImportK8s(cmd *cobra.Command, opts importK8sOptions) error {
 		Issuer:     leaf.Issuer.String(),
 		NotAfter:   leaf.NotAfter.UTC(),
 		CACert:     caPath,
+		ServerName: profile.ServerName,
 		ClientCert: certPath,
 		ClientKey:  keyPath,
 	})
@@ -293,7 +323,45 @@ func validateImportFlags(cmd *cobra.Command, opts importK8sOptions) error {
 			return fmt.Errorf("invalid --connect %q: %w", opts.connect, err)
 		}
 	}
+	if opts.serverName != "" && net.ParseIP(opts.serverName) == nil &&
+		!isK8sSubdomain(strings.ToLower(opts.serverName)) {
+		return fmt.Errorf("invalid --server-name %q: want a DNS name or IP address without a port", opts.serverName)
+	}
 	return nil
+}
+
+// caSourceRequested reports whether the caller chose where the CA bundle comes
+// from. --ca-key alone chooses that key of the client Secret.
+func caSourceRequested(cmd *cobra.Command) bool {
+	return slices.ContainsFunc(
+		[]string{"ca-file", "ca-secret", "ca-configmap", "ca-key"},
+		cmd.Flags().Changed,
+	)
+}
+
+// readUsableCABundle returns the content of the CA bundle at path, or nil when
+// a connection could not use it. It accepts what connecting accepts, which is
+// less strict than validateCABundle: a bundle that works must not be replaced.
+func readUsableCABundle(path string) []byte {
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || !x509.NewCertPool().AppendCertsFromPEM(data) {
+		return nil
+	}
+	return data
+}
+
+// isInDir reports whether the file at path is directly in dir. It compares the
+// directories themselves, since one directory can be spelled several ways.
+func isInDir(path, dir string) bool {
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	want, err := os.Stat(dir)
+	return err == nil && os.SameFile(parent, want)
 }
 
 func isK8sSubdomain(name string) bool {
@@ -484,9 +552,9 @@ func resolveCABundle(ctx context.Context, opts importK8sOptions, secret *k8sObje
 	}
 }
 
-// validateImportedPEM checks everything that would make the profile unusable
-// before any file is written, and returns the client leaf certificate.
-func validateImportedPEM(certPEM, keyPEM, caPEM []byte) (*x509.Certificate, error) {
+// validateClientPEM checks everything about the client certificate and key that
+// would make the profile unusable, and returns the leaf certificate.
+func validateClientPEM(certPEM, keyPEM []byte) (*x509.Certificate, error) {
 	if _, err := decodePEMBlocks(secretCertKey, certPEM); err != nil {
 		return nil, err
 	}
@@ -513,9 +581,6 @@ func validateImportedPEM(certPEM, keyPEM, caPEM []byte) (*x509.Certificate, erro
 			"client certificate is not valid until %s; check the system clock or the certificate",
 			leaf.NotBefore.UTC().Format(time.RFC3339),
 		)
-	}
-	if err := validateCABundle(caPEM); err != nil {
-		return nil, err
 	}
 	return leaf, nil
 }
@@ -791,6 +856,7 @@ type importK8sResult struct {
 	Issuer     string    `json:"issuer" yaml:"issuer"`
 	NotAfter   time.Time `json:"not_after" yaml:"not_after"`
 	CACert     string    `json:"ca_cert" yaml:"ca_cert"`
+	ServerName string    `json:"server_name,omitempty" yaml:"server_name,omitempty"`
 	ClientCert string    `json:"client_cert" yaml:"client_cert"`
 	ClientKey  string    `json:"client_key" yaml:"client_key"`
 }
@@ -806,13 +872,16 @@ func (r importK8sResult) String() string {
 	fmt.Fprintf(&b, "\nIssuer: %s", r.Issuer)
 	fmt.Fprintf(&b, "\nNot after: %s", r.NotAfter.Format(time.RFC3339))
 	fmt.Fprintf(&b, "\nCA cert: %s", r.CACert)
+	if r.ServerName != "" {
+		fmt.Fprintf(&b, "\nServer name: %s", r.ServerName)
+	}
 	fmt.Fprintf(&b, "\nClient cert: %s", r.ClientCert)
 	fmt.Fprintf(&b, "\nClient key: %s", r.ClientKey)
 	return b.String()
 }
 
 func (r importK8sResult) TableHeader() []string {
-	return []string{"profile", "connect", "current", "subject_cn", "issuer", "not_after", "ca_cert", "client_cert", "client_key"}
+	return []string{"profile", "connect", "current", "subject_cn", "issuer", "not_after", "ca_cert", "server_name", "client_cert", "client_key"}
 }
 
 func (r importK8sResult) TableRows() [][]string {
@@ -822,6 +891,6 @@ func (r importK8sResult) TableRows() [][]string {
 	}
 	return [][]string{{
 		r.Profile, r.Connect, current, r.SubjectCN, r.Issuer,
-		r.NotAfter.Format(time.RFC3339), r.CACert, r.ClientCert, r.ClientKey,
+		r.NotAfter.Format(time.RFC3339), r.CACert, r.ServerName, r.ClientCert, r.ClientKey,
 	}}
 }

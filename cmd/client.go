@@ -44,6 +44,7 @@ func GetClient() (*client.Client, error) {
 			TLS:            globalFlags.TLS,
 			Insecure:       globalFlags.Insecure,
 			CACert:         globalFlags.CACert,
+			ServerName:     globalFlags.ServerName,
 			ClientCert:     globalFlags.ClientCert,
 			ClientKey:      globalFlags.ClientKey,
 			Timeout:        globalFlags.Timeout,

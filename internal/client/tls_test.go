@@ -19,10 +19,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
+	"log"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -256,5 +262,128 @@ func TestInspectCertificate_StatusFlags(t *testing.T) {
 	}
 	if info := InspectCertificate(leaf, testNow.Add(-2*time.Hour)); !info.NotYetValid || info.ExpiringSoon {
 		t.Errorf("before NotBefore: %+v, want NotYetValid only", info)
+	}
+}
+
+// issueTestCert writes a certificate from a fresh CA, its key and the CA's own
+// certificate to a temporary directory. A handshake checks validity against the
+// wall clock, so unlike writeClientKeypair it is valid now, not at testNow.
+func issueTestCert(t *testing.T, usage x509.ExtKeyUsage, dnsNames ...string) (caPath, certPath, keyPath string) {
+	t.Helper()
+	newKey := func() *ecdsa.PrivateKey {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	caKey, leafKey := newKey(), newKey()
+	now := time.Now()
+	ca := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(30 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "leaf"},
+		NotBefore:    ca.NotBefore,
+		NotAfter:     ca.NotAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+		DNSNames:     dnsNames,
+	}, ca, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name, blockType string, der []byte) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return write("ca.crt", "CERTIFICATE", caDER), write("tls.crt", "CERTIFICATE", leafDER), write("tls.key", "EC PRIVATE KEY", keyDER)
+}
+
+// A node dialed on 127.0.0.1, as through kubectl port-forward, serves a
+// certificate that lists only its Service name.
+func TestBuildTransport_ServerNameOverMTLS(t *testing.T) {
+	const serviceName = "dingo-node.cardano.svc"
+	clusterCA, serverCert, serverKey := issueTestCert(t, x509.ExtKeyUsageServerAuth, serviceName)
+	clientsCA, clientCert, clientKey := issueTestCert(t, x509.ExtKeyUsageClientAuth)
+
+	pair, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientsPEM, err := os.ReadFile(clientsCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPool := x509.NewCertPool()
+	if !clientPool.AppendCertsFromPEM(clientsPEM) {
+		t.Fatal("clients CA did not load")
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.TLS.PeerCertificates[0].Subject.CommonName)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pair},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientPool,
+	}
+	srv.EnableHTTP2 = true
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	get := func(caCert, serverName string) (string, error) {
+		cfg := Config{
+			Address: srv.Listener.Addr().String(), TLS: true, CACert: caCert, ServerName: serverName,
+			ClientCert: clientCert, ClientKey: clientKey,
+		}
+		transport, err := buildTransport(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := (&http.Client{Transport: transport, Timeout: 10 * time.Second}).Get(serverBaseURL(cfg))
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		return string(body), err
+	}
+
+	if body, err := get(clusterCA, serviceName); err != nil || body != "leaf" {
+		t.Errorf("with the server name: body %q, error %v; want the client certificate accepted", body, err)
+	}
+	var hostErr x509.HostnameError
+	if _, err := get(clusterCA, ""); !errors.As(err, &hostErr) {
+		t.Errorf("without a server name: error = %v, want a hostname mismatch", err)
+	}
+	if _, err := get(clusterCA, "other.cardano.svc"); !errors.As(err, &hostErr) {
+		t.Errorf("with another server name: error = %v, want a hostname mismatch", err)
+	}
+	// The clients CA in place of the cluster CA is what a re-import used to
+	// leave in the profile.
+	var unknownCA x509.UnknownAuthorityError
+	if _, err := get(clientsCA, serviceName); !errors.As(err, &unknownCA) {
+		t.Errorf("with the clients CA: error = %v, want an unknown authority", err)
 	}
 }

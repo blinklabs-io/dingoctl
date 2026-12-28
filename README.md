@@ -95,12 +95,30 @@ dingoctl config import-k8s --secret dingoctl-client -n dingo \
 # Offline, from a manifest file or stdin
 kubectl get secret dingoctl-client -o yaml | \
   dingoctl config import-k8s --from-file - --profile mainnet
+
+# Through a port-forward, which the server certificate does not list
+kubectl port-forward -n cardano svc/dingo-node 3003 &
+dingoctl config import-k8s --secret dingoctl-client -n cardano \
+  --ca-configmap cluster-ca-bundle \
+  --connect 127.0.0.1:3003 --server-name dingo-node.cardano.svc
 ```
 
 - `--context`, `--namespace`/`-n` and `--kubeconfig` are passed to kubectl.
-- The CA bundle comes from the first of `--ca-file`, `--ca-secret`,
-  `--ca-configmap`, or the Secret's own `ca.crt` (`--ca-key` names another
-  key). Import fails if none of them holds a CA bundle.
+- The CA bundle comes from `--ca-file`, `--ca-secret` or `--ca-configmap` when
+  one is given. Otherwise an existing profile keeps the CA bundle it has, and a
+  profile without a usable one takes the Secret's own `ca.crt`. Import fails if
+  no CA bundle is found.
+- The Secret's `ca.crt` is the CA that issued the client certificate. When a
+  different CA issued the server's, name that one on the first import; later
+  imports that only renew the client certificate keep it. To replace a kept
+  bundle with the Secret's, pass `--ca-key ca.crt`; `--ca-key` also names
+  another key in the Secret, or in the `--ca-secret` or `--ca-configmap` object.
+- `--server-name <name>` sets the profile's `server_name`, the DNS name or IP
+  address the server certificate is verified against. Without it the host in
+  `connect` is used. Set it when that host is not in the certificate, such as
+  `127.0.0.1` through `kubectl port-forward` or a Tailscale address. A
+  certificate issued for a Kubernetes Service lists
+  `<node>.<namespace>.svc`.
 - The keypair, every certificate in the client chain, and the CA bundle are
   validated before anything is written. Comments and other text around the PEM
   blocks are kept; a malformed or truncated block, or one with PEM headers such
@@ -108,19 +126,21 @@ kubectl get secret dingoctl-client -o yaml | \
 - The files go to `certs/<profile>/` next to the config file in use, including
   one selected with `--config`, with mode `0600`. The profile is set to
   `tls: true` with `ca_cert`, `client_cert` and `client_key` pointing at them.
-- The three files are replaced together. If the import fails, the previous
-  files are kept.
+  A kept CA bundle from outside that directory stays where it is.
+- The files are replaced together. If the import fails, the previous files are
+  kept.
 - The profile defaults to the Secret name. Profile names may contain only
   lowercase letters, digits, `-` and `_`, so a Secret name containing `.`
   needs `--profile`.
-- An existing profile keeps its `connect`, `timeout` and `output` unless
-  `--connect` is given. A new profile defaults to `localhost:8080`.
+- An existing profile keeps its `connect`, `server_name`, `timeout` and
+  `output` unless `--connect` or `--server-name` is given; `--server-name ""`
+  clears the name. A new profile defaults to `localhost:8080`.
 
 ### Checking a Profile
 
 `config check [--profile <name>]` inspects a profile's TLS files locally.
 Without `--profile` it checks `DINGOCTL_PROFILE`, then the current profile. It
-reports the TLS file paths, the client certificate's subject CN, issuer,
+reports the TLS file paths, the server name when set, the client certificate's subject CN, issuer,
 validity window, time remaining, and a status: `plaintext`, `valid`,
 `expiring_soon` (within 7 days), `expired` or `not_yet_valid`. It exits
 non-zero when a TLS file is missing, corrupt or mismatched, or the certificate

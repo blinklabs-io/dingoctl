@@ -110,6 +110,7 @@ func checkProfile(name string, p *config.Profile, now time.Time) (configCheckRes
 		TLS:        p.TLS || p.Insecure || p.CACert != "" || p.ClientCert != "" || p.ClientKey != "",
 		Insecure:   p.Insecure,
 		CACert:     p.CACert,
+		ServerName: p.ServerName,
 		ClientCert: p.ClientCert,
 		ClientKey:  p.ClientKey,
 	}
@@ -171,6 +172,7 @@ type configCheckResult struct {
 	TLS        bool       `json:"tls" yaml:"tls"`
 	Insecure   bool       `json:"insecure" yaml:"insecure"`
 	CACert     string     `json:"ca_cert,omitempty" yaml:"ca_cert,omitempty"`
+	ServerName string     `json:"server_name,omitempty" yaml:"server_name,omitempty"`
 	ClientCert string     `json:"client_cert,omitempty" yaml:"client_cert,omitempty"`
 	ClientKey  string     `json:"client_key,omitempty" yaml:"client_key,omitempty"`
 	SubjectCN  string     `json:"subject_cn,omitempty" yaml:"subject_cn,omitempty"`
@@ -192,6 +194,9 @@ func (r configCheckResult) String() string {
 	if r.CACert != "" {
 		fmt.Fprintf(&b, "\nCA cert: %s", r.CACert)
 	}
+	if r.ServerName != "" {
+		fmt.Fprintf(&b, "\nServer name: %s", r.ServerName)
+	}
 	if r.ClientCert != "" {
 		fmt.Fprintf(&b, "\nClient cert: %s", r.ClientCert)
 		fmt.Fprintf(&b, "\nClient key: %s", r.ClientKey)
@@ -211,7 +216,7 @@ func (r configCheckResult) TableHeader() []string {
 	return []string{
 		"profile", "connect", "tls", "insecure", "subject_cn", "issuer",
 		"not_before", "not_after", "remaining",
-		"ca_cert", "client_cert", "client_key", "status",
+		"ca_cert", "server_name", "client_cert", "client_key", "status",
 	}
 }
 
@@ -226,6 +231,6 @@ func (r configCheckResult) TableRows() [][]string {
 	return [][]string{{
 		r.Profile, r.Connect, strconv.FormatBool(r.TLS), strconv.FormatBool(r.Insecure),
 		r.SubjectCN, r.Issuer, notBefore, notAfter, r.Remaining,
-		r.CACert, r.ClientCert, r.ClientKey, r.Status,
+		r.CACert, r.ServerName, r.ClientCert, r.ClientKey, r.Status,
 	}}
 }

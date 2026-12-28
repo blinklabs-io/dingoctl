@@ -206,6 +206,33 @@ func TestRootCmd_ImportCreatesProfileNamedByEnv(t *testing.T) {
 	}
 }
 
+// The profile's server name must reach the flags GetClient builds from, and
+// DINGOCTL_SERVER_NAME must win over it.
+func TestPersistentPreRun_ServerNameFromProfile(t *testing.T) {
+	t.Cleanup(resetForTest)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.SetProfile("default", config.Profile{Connect: "127.0.0.1:3003", TLS: true, ServerName: "node.cardano.svc"})
+	if err := cfg.SaveTo(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ env, want string }{
+		{"", "node.cardano.svc"},
+		{"other.cardano.svc", "other.cardano.svc"},
+	} {
+		resetForTest()
+		viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+		t.Setenv("DINGOCTL_SERVER_NAME", tt.env)
+		globalFlags.ConfigFile = path
+		if err := persistentPreRun(nil, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if globalFlags.ServerName != tt.want {
+			t.Errorf("ServerName with env %q = %q, want %q", tt.env, globalFlags.ServerName, tt.want)
+		}
+	}
+}
+
 func TestRootCmd_MissingEnvProfile(t *testing.T) {
 	tests := []struct {
 		name    string

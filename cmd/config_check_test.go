@@ -221,6 +221,7 @@ func TestConfigCheck_OutputFormats(t *testing.T) {
 func TestConfigCheck_TableColumnsMatchRows(t *testing.T) {
 	r := configCheckResult{
 		Issuer: "CN=ca", Insecure: true, CACert: "ca.crt", ClientCert: "tls.crt", ClientKey: "tls.key",
+		ServerName: "node.svc",
 	}
 	header, rows := r.TableHeader(), r.TableRows()
 	if len(rows) != 1 || len(rows[0]) != len(header) {
@@ -232,6 +233,7 @@ func TestConfigCheck_TableColumnsMatchRows(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"issuer": "CN=ca", "insecure": "true", "ca_cert": "ca.crt", "client_cert": "tls.crt", "client_key": "tls.key",
+		"server_name": "node.svc",
 	} {
 		if got[name] != want {
 			t.Errorf("column %q = %q, want %q", name, got[name], want)
@@ -338,6 +340,9 @@ func TestConfigSubcommands_HonorConfigFlag(t *testing.T) {
 		{[]string{"current"}, "node"},
 		{[]string{"set", "connect", "changed.example.com:443"}, "changed.example.com:443"},
 		{[]string{"get", "connect"}, "changed.example.com:443"},
+		{[]string{"set", "server_name", "node.cardano.svc"}, "node.cardano.svc"},
+		{[]string{"get", "server_name"}, "node.cardano.svc"},
+		{[]string{"list", "--verbose"}, "node.cardano.svc"},
 	}
 	for _, step := range steps {
 		env.out.Reset()
@@ -351,5 +356,47 @@ func TestConfigSubcommands_HonorConfigFlag(t *testing.T) {
 	got := loadTestConfig(t, env.configPath)
 	if p := got.GetProfile("node"); got.CurrentProfile != "node" || p == nil || p.Connect != "changed.example.com:443" {
 		t.Errorf("selected config was not updated: %+v", got)
+	}
+}
+
+func TestConfigCheck_ServerName(t *testing.T) {
+	const name = "dingo-node.cardano.svc"
+	for _, format := range []string{"text", "table", "json", "yaml"} {
+		t.Run(format, func(t *testing.T) {
+			env := setupConfigCmdTest(t, format)
+			writeCheckProfile(t, env, validPKI(t, "ca").caPEM, nil, nil)
+			if err := executeConfigCmd(nil, "check", "--profile", "node"); err != nil {
+				t.Fatalf("check failed: %v", err)
+			}
+			for _, label := range []string{"Server name", "server_name"} {
+				// A table always has the column.
+				if format != "table" && strings.Contains(env.out.String(), label) {
+					t.Errorf("%s output shows an unset server name: %q", format, env.out.String())
+				}
+			}
+
+			env.out.Reset()
+			if err := executeConfigCmd(nil, "set", "--profile", "node", "server_name", name); err != nil {
+				t.Fatal(err)
+			}
+			env.out.Reset()
+			if err := executeConfigCmd(nil, "check", "--profile", "node"); err != nil {
+				t.Fatalf("check failed: %v", err)
+			}
+			if !strings.Contains(env.out.String(), name) {
+				t.Errorf("%s output %q does not contain %q", format, env.out.String(), name)
+			}
+			var res map[string]any
+			switch format {
+			case "json":
+				if err := json.Unmarshal(env.out.Bytes(), &res); err != nil || res["server_name"] != name {
+					t.Errorf("server_name = %v (%v), want %q", res["server_name"], err, name)
+				}
+			case "yaml":
+				if err := yaml.Unmarshal(env.out.Bytes(), &res); err != nil || res["server_name"] != name {
+					t.Errorf("server_name = %v (%v), want %q", res["server_name"], err, name)
+				}
+			}
+		})
 	}
 }

@@ -48,6 +48,10 @@ type Profile struct {
 	// CACert is the path to a PEM CA certificate for server verification.
 	CACert string `mapstructure:"ca_cert" yaml:"ca_cert,omitempty"`
 
+	// ServerName is the name the server certificate is verified against, for
+	// when it differs from the host in Connect, such as over a port-forward.
+	ServerName string `mapstructure:"server_name" yaml:"server_name,omitempty"`
+
 	// ClientCert is the path to a PEM client certificate for mTLS.
 	ClientCert string `mapstructure:"client_cert" yaml:"client_cert,omitempty"`
 

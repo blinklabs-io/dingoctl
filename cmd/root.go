@@ -43,6 +43,7 @@ type GlobalFlags struct {
 	TLS        bool
 	Insecure   bool
 	CACert     string
+	ServerName string
 	ClientCert string
 	ClientKey  string
 	Timeout    time.Duration
@@ -266,6 +267,9 @@ func persistentPreRun(cmd *cobra.Command, _ []string) error {
 	if profile.CACert != "" {
 		viper.SetDefault("ca-cert", profile.CACert)
 	}
+	if profile.ServerName != "" {
+		viper.SetDefault("server-name", profile.ServerName)
+	}
 	if profile.ClientCert != "" {
 		viper.SetDefault("client-cert", profile.ClientCert)
 	}
@@ -286,6 +290,7 @@ func persistentPreRun(cmd *cobra.Command, _ []string) error {
 	globalFlags.TLS = viper.GetBool("tls")
 	globalFlags.Insecure = viper.GetBool("insecure")
 	globalFlags.CACert = viper.GetString("ca-cert")
+	globalFlags.ServerName = viper.GetString("server-name")
 	globalFlags.ClientCert = viper.GetString("client-cert")
 	globalFlags.ClientKey = viper.GetString("client-key")
 
