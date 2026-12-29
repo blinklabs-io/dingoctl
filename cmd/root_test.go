@@ -15,9 +15,13 @@
 package cmd
 
 import (
+	"io"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingoctl/internal/config"
 	"github.com/spf13/viper"
 )
 
@@ -161,5 +165,104 @@ func TestPersistentPreRun_InvalidOutput(t *testing.T) {
 	err := persistentPreRun(nil, nil)
 	if err == nil {
 		t.Fatal("expected error for invalid output format, got nil")
+	}
+}
+
+// setupRootCmdTest is setupConfigCmdTest for tests that run rootCmd itself.
+// Flags set on rootCmd's tree outlast a test, so callers must not rely on a
+// subcommand flag being unset after another run has set it.
+func setupRootCmdTest(t *testing.T) *configCmdEnv {
+	t.Helper()
+	env := setupConfigCmdTest(t, "")
+	resetForTest()
+	rootCmd.SetOut(io.Discard)
+	rootCmd.SetErr(io.Discard)
+	t.Cleanup(func() {
+		resetForTest()
+		rootCmd.SetArgs(nil)
+		rootCmd.SetOut(nil)
+		rootCmd.SetErr(nil)
+	})
+	return env
+}
+
+func executeRootCmd(args ...string) error {
+	rootCmd.SetArgs(args)
+	return rootCmd.Execute()
+}
+
+func TestRootCmd_ImportCreatesProfileNamedByEnv(t *testing.T) {
+	env := setupRootCmdTest(t)
+	t.Setenv("DINGOCTL_PROFILE", "newprof")
+	pki := validPKI(t, "ca")
+	env.kubectl.objects["secret/client"] = secretJSON(t, "client", tlsSecretData(pki, true))
+
+	if err := executeRootCmd("config", "import-k8s", "--secret", "client", "--profile", "newprof"); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	assertFileContent(t, filepath.Join(env.profileDir("newprof"), "tls.key"), pki.keyPEM)
+	if loadTestConfig(t, env.configPath).GetProfile("newprof") == nil {
+		t.Error("profile newprof was not saved")
+	}
+}
+
+// The profile's server name must reach the flags GetClient builds from, and
+// DINGOCTL_SERVER_NAME must win over it.
+func TestPersistentPreRun_ServerNameFromProfile(t *testing.T) {
+	t.Cleanup(resetForTest)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.Default()
+	cfg.SetProfile("default", config.Profile{Connect: "127.0.0.1:3003", TLS: true, ServerName: "node.cardano.svc"})
+	if err := cfg.SaveTo(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ env, want string }{
+		{"", "node.cardano.svc"},
+		{"other.cardano.svc", "other.cardano.svc"},
+	} {
+		resetForTest()
+		viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+		t.Setenv("DINGOCTL_SERVER_NAME", tt.env)
+		globalFlags.ConfigFile = path
+		if err := persistentPreRun(nil, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if globalFlags.ServerName != tt.want {
+			t.Errorf("ServerName with env %q = %q, want %q", tt.env, globalFlags.ServerName, tt.want)
+		}
+	}
+}
+
+func TestRootCmd_MissingEnvProfile(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{"config check of another profile", []string{"config", "check", "--profile", "node"}, false},
+		{"config check of the missing profile", []string{"config", "check", "--profile", ""}, true},
+		{"connecting command", []string{"status"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := setupRootCmdTest(t)
+			cfg := config.Default()
+			cfg.SetProfile("node", config.Profile{Connect: "node.example.com:443"})
+			if err := cfg.SaveTo(env.configPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DINGOCTL_PROFILE", "missing")
+
+			err := executeRootCmd(tt.args...)
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("command failed: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), `profile "missing" does not exist`) {
+				t.Fatalf("error = %v, want a missing-profile error", err)
+			}
+		})
 	}
 }

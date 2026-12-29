@@ -43,6 +43,7 @@ type GlobalFlags struct {
 	TLS        bool
 	Insecure   bool
 	CACert     string
+	ServerName string
 	ClientCert string
 	ClientKey  string
 	Timeout    time.Duration
@@ -52,6 +53,9 @@ type GlobalFlags struct {
 }
 
 var globalFlags GlobalFlags
+
+// configCmd is a variable so persistentPreRun can recognise its subcommands.
+var configCmd = newConfigCmd()
 
 // rootCmd is the base command for dingoctl.
 var rootCmd = &cobra.Command{
@@ -180,7 +184,7 @@ func init() {
 	// sub-commands
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newCompletionCmd())
-	rootCmd.AddCommand(newConfigCmd())
+	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(newDatabaseCmd())
 	rootCmd.AddCommand(newEventsCmd())
 	rootCmd.AddCommand(newStopCmd())
@@ -201,37 +205,57 @@ func initConfig() {
 	}
 }
 
+// selectedConfigPath returns the config file named by --config, or the default
+// location. Sub-commands must load and save through it: config.Load and
+// config.Save know nothing about the flag.
+func selectedConfigPath() string {
+	if globalFlags.ConfigFile != "" {
+		return globalFlags.ConfigFile
+	}
+	return config.GetConfigPath()
+}
+
+// resolveProfileName applies the profile precedence: the --profile value, then
+// DINGOCTL_PROFILE, then the config's current profile.
+func resolveProfileName(flagValue string, cfg *config.Config) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if name := os.Getenv("DINGOCTL_PROFILE"); name != "" {
+		return name
+	}
+	return cfg.CurrentProfile
+}
+
+// isConfigCommand reports whether cmd is 'config' or one of its subcommands.
+// They never connect, and must run without the selected profile to be able to
+// create it; a subcommand's own --profile also hides the root flag, so
+// DINGOCTL_PROFILE can name a profile the subcommand does not use.
+func isConfigCommand(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c == configCmd {
+			return true
+		}
+	}
+	return false
+}
+
 // persistentPreRun validates flags that apply to every sub-command.
 func persistentPreRun(cmd *cobra.Command, _ []string) error {
-	// Load the configuration from the XDG-compliant path
-	var cfg *config.Config
-	var err error
-
-	if globalFlags.ConfigFile != "" {
-		cfg, err = config.LoadFrom(globalFlags.ConfigFile)
-	} else {
-		cfg, err = config.Load()
-	}
-
+	cfg, err := config.LoadFrom(selectedConfigPath())
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}
 
-	// Determine which profile to use
-	profileName := globalFlags.Profile
-	if profileName == "" {
-		// Check environment variable
-		profileName = os.Getenv("DINGOCTL_PROFILE")
-	}
-	if profileName == "" {
-		// Use current profile from config
-		profileName = cfg.CurrentProfile
-	}
+	profileName := resolveProfileName(globalFlags.Profile, cfg)
 
 	// Get the profile settings
 	profile := cfg.GetProfile(profileName)
 	if profile == nil {
-		return fmt.Errorf("profile %q does not exist", profileName)
+		if !isConfigCommand(cmd) {
+			return fmt.Errorf("profile %q does not exist", profileName)
+		}
+		profile = &config.Profile{}
 	}
 
 	// Apply profile settings to viper (these become the base layer)
@@ -242,6 +266,9 @@ func persistentPreRun(cmd *cobra.Command, _ []string) error {
 	viper.SetDefault("insecure", profile.Insecure)
 	if profile.CACert != "" {
 		viper.SetDefault("ca-cert", profile.CACert)
+	}
+	if profile.ServerName != "" {
+		viper.SetDefault("server-name", profile.ServerName)
 	}
 	if profile.ClientCert != "" {
 		viper.SetDefault("client-cert", profile.ClientCert)
@@ -263,6 +290,7 @@ func persistentPreRun(cmd *cobra.Command, _ []string) error {
 	globalFlags.TLS = viper.GetBool("tls")
 	globalFlags.Insecure = viper.GetBool("insecure")
 	globalFlags.CACert = viper.GetString("ca-cert")
+	globalFlags.ServerName = viper.GetString("server-name")
 	globalFlags.ClientCert = viper.GetString("client-cert")
 	globalFlags.ClientKey = viper.GetString("client-key")
 

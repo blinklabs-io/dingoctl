@@ -64,6 +64,9 @@ func LoadFrom(path string) (*Config, error) {
 				if caCert := v.GetString("ca_cert"); caCert != "" {
 					defaultProfile.CACert = caCert
 				}
+				if serverName := v.GetString("server_name"); serverName != "" {
+					defaultProfile.ServerName = serverName
+				}
 				if clientCert := v.GetString("client_cert"); clientCert != "" {
 					defaultProfile.ClientCert = clientCert
 				}
